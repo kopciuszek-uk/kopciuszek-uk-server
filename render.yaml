@@ -1,0 +1,29 @@
+# Render (darmowy plan) — Blueprint. Sekrety wpisujesz w panelu Render,
+# nie w tym pliku. Szczegóły w README.md.
+services:
+  - type: web
+    name: kopciuszek-uk-server
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: "node src/server.js"
+    healthCheckPath: /health
+    envVars:
+      - key: JWT_SECRET
+        generateValue: true
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_USERNAME
+        value: Dawid84
+      - key: ADMIN_CITY
+        value: Bracknell
+      - key: SEED_DEMO
+        value: "true"
+      - key: CORS_ORIGINS
+        value: "*"

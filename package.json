@@ -1,0 +1,1 @@
+{"description":"Backend KOPciuszek UK — konta, ogłoszenia, czat, zamówienia testowe (Node.js, zero zależności)","engines":{"node":">=22"},"name":"kopciuszek-uk-server","private":true,"scripts":{"start":"node src/server.js","test":"node test/e2e.js"},"version":"1.0.0"}

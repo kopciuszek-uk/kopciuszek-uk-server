@@ -1,0 +1,151 @@
+# KOPciuszek UK — serwer (backend)
+
+Prawdziwy serwer z kontami dla KOPciuszek UK: jedna baza, te same konta
+i ogłoszenia w aplikacji internetowej, na Androidzie i na iPhonie.
+To rozwiązuje problem linku z kopią danych — wszyscy widzą to samo,
+a ogłoszenia znajomych trafiają do panelu Dawida.
+
+## Stack i dlaczego
+
+- **Node.js (min. 22), zero zależności** — serwer to czysty Node (`node:http`),
+  hasła hashowane scrypt, tokeny JWT HS256. Nic nie trzeba instalować,
+  start jest szybki, a darmowy hosting łatwo to udźwignie.
+- **Produkcja: Supabase (PostgreSQL)** — darmowy plan: baza 500 MB,
+  2 projekty. Serwer łączy się przez REST API kluczem `service_role`,
+  który zostaje **tylko na serwerze** (nigdy w aplikacji).
+  Uwaga: darmowy projekt Supabase pauzuje po ok. tygodniu bez aktywności
+  (odwiedziny użytkowników temu zapobiegają) i nie ma automatycznych
+  kopii zapasowych — patrz sekcja „Kopie zapasowe”.
+- **Hosting serwera: Render (darmowy plan)** — darmowa usługa web usypia
+  po 15 minutach bez ruchu i budzi się ok. 1 minutę przy pierwszym
+  wejściu. Na start i testy ze znajomymi to wystarczy; gdy pojawią się
+  prawdziwi użytkownicy, plan Starter (ok. $7/mies.) usuwa usypianie.
+- **Lokalnie/testy: SQLite** wbudowane w Node — bez Supabase serwer działa
+  na własnym komputerze (`npm start`), dane w pliku `kopciuszek.db`.
+
+Koszt na starcie: **0 zł** (Supabase Free + Render Free).
+Przy wzroście: Render Starter ok. $7/mies. (serwer nie usypia),
+Supabase Pro od $25/mies. (baza bez pauz, kopie zapasowe) — dopiero
+gdy darmowe limity zaczną przeszkadzać. Zdjęcia trzymamy na razie
+w bazie (base64, max 5 × 2 MB na ogłoszenie); przy setkach ogłoszeń
+przeniesiemy je do Supabase Storage.
+
+## Co umie API
+
+| Metoda i ścieżka | Co robi | Konto |
+|---|---|---|
+| `GET /health` | czy serwer żyje | — |
+| `POST /api/auth/register` | rejestracja (email, hasło, nazwa, miasto) | — |
+| `POST /api/auth/login` | logowanie, zwraca token | — |
+| `GET/PUT /api/me` | profil (nazwa unikalna, miasto, bio) | tak |
+| `GET /api/listings?q=&category=&city=&size=&minPricePence=&maxPricePence=&sort=` | lista + wyszukiwanie i filtry | opcjonalnie |
+| `POST /api/listings` | wystaw ogłoszenie (do 5 zdjęć) | tak |
+| `GET /api/listings/:id` | szczegóły | opcjonalnie |
+| `PUT/DELETE /api/listings/:id` | edycja/usunięcie własnego | tak |
+| `GET /api/sellers/:username` | profil sprzedawcy i jego ogłoszenia | — |
+| `GET/POST/DELETE /api/favourites[/:listingId]` | ulubione | tak |
+| `POST /api/threads`, `GET /api/threads`, `GET/POST /api/threads/:id/messages` | czat kupujący–sprzedawca | tak |
+| `POST /api/orders` | testowe „Kup teraz”, prowizja 10% | tak |
+| `GET /api/orders` | moje zakupy i sprzedaże | tak |
+| `GET /api/admin/overview`, `GET /api/admin/users` | panel właściciela | admin |
+| `DELETE /api/admin/listings/:id`, `POST /api/admin/remove-demo` | moderacja | admin |
+
+Bezpieczeństwo: hasła tylko jako hash scrypt, token JWT, walidacja
+wszystkich pól, limit 2 MB na zdjęcie i 5 zdjęć, edycja tylko własnych
+ogłoszeń, czat tylko dla uczestników, panel tylko dla roli `admin`,
+rate limiting (logowanie, rejestracja, wystawianie, wiadomości), CORS,
+nagłówki bezpieczeństwa, sekrety wyłącznie ze zmiennych środowiskowych.
+Płatności są testowe (`status: testowe_oplacone`) — w kodzie jest
+oznaczone miejsce pod Stripe (PaymentIntent + webhook).
+
+## Uruchomienie lokalne i testy
+
+```bash
+cd kopciuszek-uk-server
+JWT_SECRET=losowy-sekret-min-16-znakow SEED_DEMO=true \
+ADMIN_EMAIL=twoj@email ADMIN_PASSWORD=mocne-haslo npm start
+# serwer: http://localhost:3000/health
+npm test   # test end-to-end: 30 sprawdzeń, SQLite w pamięci
+```
+
+## Wdrożenie krok po kroku (robi Dawid, ok. 15 minut, koszt 0 zł)
+
+### Krok 1: Supabase (baza danych)
+
+1. Wejdź na supabase.com → **Start your project** → załóż konto
+   (najprościej przyciskiem GitHub albo Google).
+2. **New project**: nazwa `kopciuszek-uk`, ustaw hasło bazy
+   (zapisz je u siebie, nie wysyłaj Cooperowi), region np. London (eu-west-2),
+   plan **Free** → **Create new project**. Poczekaj ok. 2 minuty.
+3. Po lewej **SQL Editor** → **New query** → wklej całą zawartość pliku
+   `db/schema.sql` z tego folderu → **Run**. Ma pokazać sukces bez błędów.
+4. Po lewej **Project Settings → API**: skopiuj **Project URL**
+   (wygląda jak `https://xxxx.supabase.co`) oraz klucz **`service_role`**.
+   Klucz service_role wklejasz **tylko w panelu Render** (krok 2),
+   nigdy do aplikacji i nie wysyłasz go na czacie.
+
+### Krok 2: Render (serwer)
+
+1. Wejdź na render.com → **Get Started** → załóż konto (GitHub/Google).
+2. **New +** → **Web Service**. Render poprosi o repozytorium Git —
+   Cooper przygotuje kod do wgrania; jeśli nie masz konta GitHub,
+   załóż je (darmowe) i powiedz Cooperowi, to poprowadzi Cię dalej.
+   Alternatywa bez GitHuba: Railway albo Fly.io — zapytaj Coopera.
+3. Ustawienia usługi: Runtime **Node**, Build Command: `true`,
+   Start Command: `node src/server.js`, Instance Type: **Free**.
+   (Plik `render.yaml` w tym folderze ustawia to automatycznie,
+   jeśli wybierzesz Blueprint.)
+4. W sekcji **Environment Variables** dodaj:
+   - `JWT_SECRET` — losowy długi ciąg (Render może wygenerować)
+   - `SUPABASE_URL` — Project URL z kroku 1.4
+   - `SUPABASE_SERVICE_ROLE_KEY` — klucz service_role z kroku 1.4
+   - `ADMIN_EMAIL` — Twój email (konto właściciela Dawid84)
+   - `ADMIN_PASSWORD` — mocne hasło, które sam wymyślasz
+   - `ADMIN_USERNAME` = `Dawid84`, `ADMIN_CITY` = `Bracknell`
+   - `SEED_DEMO` = `true`, `CORS_ORIGINS` = `*`
+5. **Create Web Service** i poczekaj na status **Live**.
+   Adres serwera wygląda jak `https://kopciuszek-uk-server.onrender.com`.
+6. Sprawdź w przeglądarce: `https://TWÓJ-ADRES.onrender.com/health`
+   — ma pokazać `{"ok":true,...}` (pierwsze wejście po uśpieniu
+   może trwać ok. minuty).
+
+### Co przekazujesz Cooperowi
+
+Tylko **adres serwera** (np. `https://kopciuszek-uk-server.onrender.com`).
+Żadnych haseł ani klucza service_role — one zostają w panelach
+Supabase i Render. Po otrzymaniu adresu Cooper podepnie aplikację
+internetową i Androida do tego API i przetestuje przepływ ze znajomym.
+
+## Kopie zapasowe
+
+- Darmowy Supabase nie robi automatycznych kopii. Raz w miesiącu:
+  Supabase → **Database → Backups** (jeśli dostępne) albo eksport
+  przez SQL Editor; Cooper może też zrobić eksport przez API.
+- Na planie Supabase Pro kopie dzienne są automatyczne.
+- Kod serwera trzymaj w repozytorium Git (GitHub) — to kopia aplikacji.
+
+## Plan podpięcia aplikacji (po wdrożeniu serwera)
+
+### Wersja internetowa (artifact `kopciuszek-uk`)
+1. Ekran logowania/rejestracji (email + hasło) zamiast konta z linku;
+   token JWT zapisany w przeglądarce, nagłówek `Authorization: Bearer`.
+2. Lista ogłoszeń, wystawianie ze zdjęciami (zmniejszanie przed wysyłką),
+   ulubione, czat i „Kup teraz” wołają API zamiast lokalnej bazy artifactu.
+3. Panel właściciela z `/api/admin/*` (tylko konto Dawid84).
+4. Ciemny motyw granat/turkus/koral bez zmian.
+
+### Android (`uk.kopciuszek.app`, obecnie 1.3.0 local-only)
+1. Klient HTTP (fetch w WebView albo natywny) + adres serwera w konfiguracji.
+2. Logowanie/rejestracja, token w bezpiecznym miejscu aplikacji.
+3. Ogłoszenia, zdjęcia, ulubione, czat i zamówienia z API — te same konta
+   co w wersji internetowej; moduły paczki/kurier/rachunki zostają lokalne
+   do czasu integracji z przewoźnikami.
+4. Obsługa braku sieci: komunikat po polsku i ponowienie, bez utraty formularza.
+5. Nowa wersja APK (1.4.0) tym samym kluczem, dane lokalne zachowane.
+
+### Kolejne kroki po serwerze
+1. Test ze znajomym: konto, ogłoszenie ze zdjęciem, czat, zakup testowy —
+   wszystko widoczne w panelu Dawida.
+2. Stripe: konto sprzedawcy Dawida, prawdziwe płatności, wypłaty po prowizji 10%.
+3. Google Play: 12 testerów przez 14 dni; potem App Store dla iPhone'a.
+4. Paczki/kurier: umowa z pośrednikiem kurierskim, prawdziwe ceny i śledzenie.
