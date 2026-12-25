@@ -1,0 +1,137 @@
+'use strict';
+/**
+ * Warstwa danych KOPciuszek UK.
+ * Produkcja: Supabase (PostgreSQL) przez REST API — zmienne SUPABASE_URL
+ * i SUPABASE_SERVICE_ROLE_KEY. Klucz service-role zostaje TYLKO na serwerze.
+ * Lokalnie/testy: SQLite (wbudowany w Node.js 22+, zero zależności).
+ * Obie implementacje mają ten sam interfejs: insert/get/find/all/update/remove.
+ */
+
+const TABLES = {
+  users: ['id','email','password_hash','username','city','bio','role','created_at'],
+  listings: ['id','seller_id','seller_name','title','category','condition','brand','size','price_pence','city','description','delivery','status','is_demo','created_at'],
+  listing_images: ['id','listing_id','mime_type','data_base64','position','created_at'],
+  favourites: ['id','user_id','listing_id','created_at'],
+  threads: ['id','listing_id','buyer_id','seller_id','created_at'],
+  messages: ['id','thread_id','sender_id','body','created_at'],
+  orders: ['id','listing_id','buyer_id','seller_id','price_pence','commission_pence','status','created_at'],
+};
+
+function boolToInt(v) { return typeof v === 'boolean' ? (v ? 1 : 0) : v; }
+function normalizeRow(table, row) {
+  if (!row) return row;
+  const out = { ...row };
+  if (table === 'listings' && 'is_demo' in out) out.is_demo = !!out.is_demo;
+  return out;
+}
+
+class SqliteStore {
+  constructor(path) {
+    const { DatabaseSync } = require('node:sqlite');
+    this.db = new DatabaseSync(path || ':memory:');
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    for (const [table, cols] of Object.entries(TABLES)) {
+      const defs = cols.map((c) => {
+        if (c === 'id') return 'id TEXT PRIMARY KEY';
+        if (c === 'is_demo') return 'is_demo INTEGER NOT NULL DEFAULT 0';
+        if (c.endsWith('_pence')) return `${c} INTEGER NOT NULL DEFAULT 0`;
+        if (c === 'position') return 'position INTEGER NOT NULL DEFAULT 0';
+        return `${c} TEXT`;
+      }).join(', ');
+      this.db.exec(`CREATE TABLE IF NOT EXISTS ${table} (${defs})`);
+    }
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_email_uq ON users(email)');
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_username_uq ON users(username)');
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS favourites_uq ON favourites(user_id, listing_id)');
+    this.kind = 'sqlite';
+  }
+  async insert(table, row) {
+    const cols = TABLES[table].filter((c) => row[c] !== undefined);
+    const sql = `INSERT INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`;
+    this.db.prepare(sql).run(...cols.map((c) => boolToInt(row[c])));
+    return normalizeRow(table, row);
+  }
+  async get(table, id) {
+    const row = this.db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(id);
+    return normalizeRow(table, row || null);
+  }
+  async find(table, filters = {}) {
+    const keys = Object.keys(filters);
+    const where = keys.length ? ' WHERE ' + keys.map((k) => `${k} = ?`).join(' AND ') : '';
+    const rows = this.db.prepare(`SELECT * FROM ${table}${where}`).all(...keys.map((k) => boolToInt(filters[k])));
+    return rows.map((r) => normalizeRow(table, r));
+  }
+  async all(table) { return this.find(table, {}); }
+  async update(table, id, patch) {
+    const keys = Object.keys(patch).filter((k) => TABLES[table].includes(k) && k !== 'id');
+    if (!keys.length) return this.get(table, id);
+    const sql = `UPDATE ${table} SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`;
+    this.db.prepare(sql).run(...keys.map((k) => boolToInt(patch[k])), id);
+    return this.get(table, id);
+  }
+  async remove(table, id) {
+    this.db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id);
+  }
+}
+
+class SupabaseStore {
+  constructor(url, serviceKey) {
+    this.base = url.replace(/\/$/, '') + '/rest/v1';
+    this.key = serviceKey;
+    this.kind = 'supabase-postgres';
+  }
+  async req(method, path, body, extraHeaders = {}) {
+    const res = await fetch(this.base + path, {
+      method,
+      headers: {
+        apikey: this.key,
+        Authorization: `Bearer ${this.key}`,
+        'Content-Type': 'application/json',
+        Prefer: 'return=representation',
+        ...extraHeaders,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    if (!res.ok) {
+      const err = new Error(`Supabase ${method} ${path} -> ${res.status}: ${typeof data === 'string' ? data : JSON.stringify(data)}`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+  async insert(table, row) {
+    const rows = await this.req('POST', `/${table}`, row);
+    return normalizeRow(table, Array.isArray(rows) ? rows[0] : rows);
+  }
+  async get(table, id) {
+    const rows = await this.req('GET', `/${table}?id=eq.${encodeURIComponent(id)}&select=*`);
+    return normalizeRow(table, rows && rows[0] ? rows[0] : null);
+  }
+  async find(table, filters = {}) {
+    const qs = Object.entries(filters)
+      .map(([k, v]) => `${k}=eq.${encodeURIComponent(v)}`)
+      .join('&');
+    const rows = await this.req('GET', `/${table}?select=*${qs ? '&' + qs : ''}`);
+    return (rows || []).map((r) => normalizeRow(table, r));
+  }
+  async all(table) { return this.find(table, {}); }
+  async update(table, id, patch) {
+    const rows = await this.req('PATCH', `/${table}?id=eq.${encodeURIComponent(id)}`, patch);
+    return normalizeRow(table, Array.isArray(rows) ? rows[0] : rows);
+  }
+  async remove(table, id) {
+    await this.req('DELETE', `/${table}?id=eq.${encodeURIComponent(id)}`);
+  }
+}
+
+function createStore(env = process.env) {
+  if (env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY) {
+    return new SupabaseStore(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY);
+  }
+  return new SqliteStore(env.SQLITE_PATH || './kopciuszek.db');
+}
+
+module.exports = { createStore, SqliteStore, SupabaseStore, TABLES };
