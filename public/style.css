@@ -202,3 +202,15 @@ th{color:var(--muted);font-weight:600}
   .radio-card{padding:11px 10px}
   .countdown{font-size:16px}
 }
+
+/* ---------- Przełącznik języka PL/EN ---------- */
+.langswitch{margin-left:auto;display:flex;border:1.5px solid var(--line);border-radius:999px;overflow:hidden;flex:none}
+.topnav + .langswitch{margin-left:0}
+.langswitch button{background:none;border:0;color:var(--muted);font:inherit;font-size:13.5px;font-weight:700;
+  padding:6px 11px;cursor:pointer;line-height:1.2}
+.langswitch button.on{background:var(--teal);color:#04262b}
+.langswitch button:hover:not(.on){color:var(--text)}
+@media (max-width:760px){
+  .langswitch{margin-left:auto}
+  .brand small{display:none}
+}
