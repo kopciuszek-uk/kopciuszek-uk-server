@@ -1101,6 +1101,55 @@ async function main() {
       }
     }
 
+
+    // Język angielski: przełącznik PL/EN, komunikaty serwera i asystent paczek
+    {
+      pageRes = await fetch(`${base}/`);
+      pageText = await pageRes.text();
+      ok('przełącznik języka PL/EN w nagłówku strony',
+        pageRes.status === 200 && pageText.includes('id="langswitch"'));
+      pageRes = await fetch(`${base}/app.js`);
+      pageText = await pageRes.text();
+      ok('frontend: słownik EN, zapis wyboru w localStorage i nagłówek x-kop-lang',
+        pageText.includes('STR_EN') && pageText.includes("localStorage.getItem('kop_lang')")
+        && pageText.includes("localStorage.setItem('kop_lang', lang)")
+        && pageText.includes("'x-kop-lang': lang")
+        && pageText.includes('"Ogłoszenia": "Listings"')
+        && pageText.includes('Send a parcel'));
+      pageRes = await fetch(`${base}/style.css`);
+      pageText = await pageRes.text();
+      ok('przełącznik języka ma style (też na mobile)', pageText.includes('.langswitch'));
+
+      // Komunikat błędu serwera po angielsku tylko z nagłówkiem x-kop-lang: en
+      let resEn = await fetch(`${base}/api/listings/nie-ma-takiego`, { headers: { 'x-kop-lang': 'en' } });
+      let dataEn = await resEn.json();
+      ok('błąd API po angielsku z nagłówkiem x-kop-lang: en',
+        resEn.status === 404 && /listing does not exist/i.test(dataEn.error || ''));
+      resEn = await fetch(`${base}/api/listings/nie-ma-takiego`);
+      dataEn = await resEn.json();
+      ok('błąd API bez nagłówka nadal po polsku (domyślny)',
+        resEn.status === 404 && (dataEn.error || '').includes('Ogłoszenie nie istnieje'));
+
+      // Asystent paczek po angielsku (lang: 'en' w body)
+      r = await call('POST', '/api/parcel-assistant', {
+        body: {
+          lang: 'en', description: 'used clothes, shoes and a power bank', direction: 'uk_pl',
+          weightKg: 2, lengthCm: 40, widthCm: 30, heightCm: 20, valueGbp: 30,
+        },
+      });
+      const enText = JSON.stringify(r.data);
+      ok('asystent EN: podsumowanie, ostrzeżenia i przewoźnicy po angielsku',
+        r.status === 200 && /chargeable weight/i.test(r.data.summary || '')
+        && !enText.includes('Baterie litowe') && !enText.includes('najtańsza')
+        && r.data.carriers.some((c) => (c.tags || []).includes('cheapest')));
+      r = await call('POST', '/api/parcel-assistant/ask', {
+        body: { lang: 'en', question: 'Can I send a power bank to Poland?' },
+      });
+      ok('asystent EN: odpowiedź o powerbanku po angielsku',
+        r.status === 200 && /lithium|power bank/i.test(r.data.answer || '')
+        && !(r.data.answer || '').includes('Powerbanki i baterie'));
+    }
+
     console.log(`\nWszystkie testy przeszły: ${passed}/${passed}`);
   } finally {
     server.close();
