@@ -8,14 +8,14 @@
  */
 
 const TABLES = {
-  users: ['id','email','password_hash','username','city','bio','role','created_at'],
+  users: ['id','email','password_hash','username','city','bio','role','created_at','stripe_account_id','stripe_charges_enabled','stripe_payouts_enabled'],
   listings: ['id','seller_id','seller_name','title','category','condition','brand','size','price_pence','city','description','delivery','status','is_demo','created_at','sale_type','auction_ends_at'],
   bids: ['id','listing_id','bidder_id','bidder_name','amount_pence','created_at'],
   listing_images: ['id','listing_id','mime_type','data_base64','position','created_at'],
   favourites: ['id','user_id','listing_id','created_at'],
   threads: ['id','listing_id','buyer_id','seller_id','created_at'],
   messages: ['id','thread_id','sender_id','body','created_at'],
-  orders: ['id','listing_id','buyer_id','seller_id','price_pence','commission_pence','status','created_at','stripe_session_id','paid_at','payment_due_at'],
+  orders: ['id','listing_id','buyer_id','seller_id','price_pence','commission_pence','status','created_at','stripe_session_id','paid_at','payment_due_at','payout_type'],
   parcels: ['id','user_id','status','service_slug','service_name','collection_date','label_price_pence','markup_pence','total_pence','weight_kg','length_cm','width_cm','height_cm','value_pence','export_reason','sender_json','recipient_json','contents_json','stripe_session_id','paid_at','p2g_order_id','p2g_order_line_id','p2g_hash','label_url','tracking_stage','tracking_json','error_message','created_at','updated_at'],
 };
 
@@ -24,6 +24,10 @@ function normalizeRow(table, row) {
   if (!row) return row;
   const out = { ...row };
   if (table === 'listings' && 'is_demo' in out) out.is_demo = !!out.is_demo;
+  if (table === 'users') {
+    if ('stripe_charges_enabled' in out) out.stripe_charges_enabled = !!out.stripe_charges_enabled;
+    if ('stripe_payouts_enabled' in out) out.stripe_payouts_enabled = !!out.stripe_payouts_enabled;
+  }
   return out;
 }
 
@@ -35,6 +39,7 @@ class SqliteStore {
     const colDef = (c) => {
       if (c === 'id') return 'id TEXT PRIMARY KEY';
       if (c === 'is_demo') return 'is_demo INTEGER NOT NULL DEFAULT 0';
+      if (c === 'stripe_charges_enabled' || c === 'stripe_payouts_enabled') return `${c} INTEGER NOT NULL DEFAULT 0`;
       if (c === 'sale_type') return "sale_type TEXT NOT NULL DEFAULT 'kup_teraz'";
       if (c.endsWith('_pence')) return `${c} INTEGER NOT NULL DEFAULT 0`;
       if (c === 'position') return 'position INTEGER NOT NULL DEFAULT 0';

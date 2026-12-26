@@ -50,6 +50,10 @@ function createStripeClient(env = process.env, fetchImpl = globalThis.fetch) {
   const secretKey = (env.STRIPE_SECRET_KEY || '').trim();
   const publishableKey = (env.STRIPE_PUBLISHABLE_KEY || '').trim();
   const webhookSecret = (env.STRIPE_WEBHOOK_SECRET || '').trim();
+  // Zdarzenia kont połączonych (account.updated) Stripe wysyła osobnym
+  // endpointem Connect z własnym sekretem — obsługujemy oba sekrety.
+  const connectWebhookSecret = (env.STRIPE_CONNECT_WEBHOOK_SECRET || '').trim();
+  const webhookSecrets = [webhookSecret, connectWebhookSecret].filter(Boolean);
   const mode = stripeMode(secretKey);
   const enabled = !!secretKey;
 
@@ -81,11 +85,22 @@ function createStripeClient(env = process.env, fetchImpl = globalThis.fetch) {
     enabled,
     mode,
     publishableKey: publishableKey || null,
-    webhookConfigured: !!webhookSecret,
+    webhookConfigured: webhookSecrets.length > 0,
+    connectWebhookConfigured: !!connectWebhookSecret,
 
-    /** Hostowana strona płatności Stripe (karta, Apple Pay, Google Pay). */
-    createCheckoutSession({ orderId, listingId, buyerId, sellerId, title, amountPence, successUrl, cancelUrl, customerEmail, expiresAtSec, metadata: extraMetadata }) {
+    /** Hostowana strona płatności Stripe (karta, Apple Pay, Google Pay).
+     *  Gdy sprzedawca ma konto Connect: destination charge — całość minus
+     *  application fee (prowizja KOPciuszka) trafia na konto sprzedawcy,
+     *  opłatę Stripe ponosi platforma (konto Dawida). */
+    createCheckoutSession({ orderId, listingId, buyerId, sellerId, title, amountPence, successUrl, cancelUrl, customerEmail, expiresAtSec, metadata: extraMetadata, destinationAccountId, applicationFeePence }) {
       const metadata = { orderId, listingId, buyerId, sellerId, ...(extraMetadata || {}) };
+      const paymentIntentData = { metadata };
+      if (destinationAccountId) {
+        paymentIntentData.transfer_data = { destination: destinationAccountId };
+        if (Number.isInteger(applicationFeePence) && applicationFeePence > 0) {
+          paymentIntentData.application_fee_amount = applicationFeePence;
+        }
+      }
       return apiRequest('POST', '/checkout/sessions', {
         mode: 'payment',
         success_url: successUrl,
@@ -103,8 +118,41 @@ function createStripeClient(env = process.env, fetchImpl = globalThis.fetch) {
           },
         }],
         metadata,
-        payment_intent_data: { metadata },
+        payment_intent_data: paymentIntentData,
       });
+    },
+
+    /** Konto Express sprzedawcy (GB). Wymaga włączonego Connect w panelu
+     *  Stripe platformy oraz klucza z uprawnieniami do kont Connect. */
+    createConnectAccount({ email, userId, username }) {
+      return apiRequest('POST', '/accounts', {
+        type: 'express',
+        country: 'GB',
+        email: email || undefined,
+        capabilities: {
+          card_payments: { requested: true },
+          transfers: { requested: true },
+        },
+        business_profile: {
+          product_description: 'Sprzedaż używanych ubrań przez KOPciuszek UK',
+        },
+        metadata: { kopciuszekUserId: userId || '', kopciuszekUsername: username || '' },
+      });
+    },
+
+    /** Jednorazowy link do hostowanego onboardingu Stripe (dane, bank, KYC). */
+    createAccountLink({ accountId, refreshUrl, returnUrl }) {
+      return apiRequest('POST', '/account_links', {
+        account: accountId,
+        refresh_url: refreshUrl,
+        return_url: returnUrl,
+        type: 'account_onboarding',
+        collect: 'currently_due',
+      });
+    },
+
+    retrieveAccount(accountId) {
+      return apiRequest('GET', `/accounts/${encodeURIComponent(accountId)}`);
     },
 
     retrieveCheckoutSession(sessionId) {
@@ -117,7 +165,7 @@ function createStripeClient(env = process.env, fetchImpl = globalThis.fetch) {
      * Zwraca true/false; porównanie w stałym czasie, tolerancja czasu.
      */
     verifyWebhookSignature(rawBody, signatureHeader, toleranceSec = WEBHOOK_TOLERANCE_SEC, nowSec = Math.floor(Date.now() / 1000)) {
-      if (!webhookSecret || !signatureHeader || typeof rawBody !== 'string') return false;
+      if (!webhookSecrets.length || !signatureHeader || typeof rawBody !== 'string') return false;
       let timestamp = null;
       const signatures = [];
       for (const part of String(signatureHeader).split(',')) {
@@ -130,12 +178,13 @@ function createStripeClient(env = process.env, fetchImpl = globalThis.fetch) {
       }
       if (!Number.isFinite(timestamp) || !signatures.length) return false;
       if (Math.abs(nowSec - timestamp) > toleranceSec) return false;
-      const expected = crypto.createHmac('sha256', webhookSecret)
-        .update(`${timestamp}.${rawBody}`, 'utf8').digest();
+      const expectedList = webhookSecrets.map((secret) => crypto.createHmac('sha256', secret)
+        .update(`${timestamp}.${rawBody}`, 'utf8').digest());
       return signatures.some((sig) => {
         let given;
         try { given = Buffer.from(sig, 'hex'); } catch { return false; }
-        return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+        return expectedList.some((expected) =>
+          given.length === expected.length && crypto.timingSafeEqual(given, expected));
       });
     },
   };

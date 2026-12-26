@@ -50,7 +50,7 @@ const notFound = (m = 'Nie znaleziono.') => new HttpError(404, m);
 // albo licytacji przed migracją zwraca czytelny błąd 503 zamiast 500.
 function isSchemaMissingError(err) {
   const msg = String((err && err.message) || err || '');
-  return /sale_type|auction_ends_at|stripe_session_id|paid_at|payment_due_at|\bbids\b|\bparcels\b|PGRST204|PGRST205|42703|42P01|schema cache|listings_status_check|listings_sale_type_check/i.test(msg)
+  return /sale_type|auction_ends_at|stripe_session_id|paid_at|payment_due_at|stripe_account_id|stripe_charges_enabled|stripe_payouts_enabled|payout_type|\bbids\b|\bparcels\b|PGRST204|PGRST205|42703|42P01|schema cache|listings_status_check|listings_sale_type_check/i.test(msg)
     && /column|relation|table|schema|constraint|does not exist|not find|check/i.test(msg);
 }
 const paymentsSchemaUnavailable = () => new HttpError(503,
@@ -70,6 +70,16 @@ async function withParcelsSchemaGuard(fn) {
 async function withPaymentsSchemaGuard(fn) {
   try { return await fn(); } catch (err) {
     if (isSchemaMissingError(err)) throw paymentsSchemaUnavailable();
+    throw err;
+  }
+}
+const connectSchemaUnavailable = () => new HttpError(503,
+  'Automatyczne wypłaty (Stripe Connect) wymagają aktualizacji bazy danych. Administrator musi uruchomić migrację SQL w Supabase '
+  + '(sekcja „MIGRACJA: Stripe Connect” w pliku db/schema.sql), a potem spróbować ponownie. '
+  + 'Sprzedaż i płatności działają bez zmian, wypłaty są na razie ręczne.');
+async function withConnectSchemaGuard(fn) {
+  try { return await fn(); } catch (err) {
+    if (isSchemaMissingError(err)) throw connectSchemaUnavailable();
     throw err;
   }
 }
@@ -779,12 +789,14 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
   // Bez kluczy Stripe: zamówienia testowe jak dotąd. Z kluczami: Stripe
   // Checkout, zamówienie 'oczekuje_platnosci', a sprzedane dopiero po
   // potwierdzeniu płatności (webhook albo weryfikacja sesji przy powrocie).
-  // Pieniądze trafiają na konto Stripe właściciela; wypłata sprzedawcy jest
-  // ręczna (kwota do wypłaty w zamówieniach/panelu) do czasu Stripe Connect.
+  // Pieniądze trafiają na konto Stripe właściciela; sprzedawca z aktywnym
+  // kontem Connect dostaje swoją część automatycznie (destination charge,
+  // prowizja 10% jako application fee), bez konta wypłata jest ręczna.
   const publicOrder = (o, listingTitle) => ({
     ...o,
     listingTitle: listingTitle || null,
     sellerPayoutPence: o.price_pence - o.commission_pence,
+    payoutType: o.payout_type === 'automatyczna' ? 'automatyczna' : 'reczna',
     testPayment: !stripeClient.enabled || stripeClient.mode === 'test'
       || ['testowe_oplacone', 'aukcja_testowe_oplacone'].includes(o.status),
   });
@@ -797,8 +809,16 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     return `${proto}://${host}`;
   }
 
+  // Sprzedawca gotowy na automatyczną wypłatę: konto Connect istnieje
+  // i Stripe potwierdził charges+payouts. Brak kolumn (przed migracją)
+  // albo brak konta = sprzedaż jak dotąd, wypłata ręczna.
+  const sellerConnectReady = (seller) => !!(seller && seller.stripe_account_id
+    && seller.stripe_charges_enabled && seller.stripe_payouts_enabled);
+
   async function createCheckoutForOrder(req, order, listing, buyer) {
     const base = siteBaseUrl(req);
+    const seller = listing.seller_id ? await store.get('users', listing.seller_id).catch(() => null) : null;
+    const connectReady = sellerConnectReady(seller);
     const session = await stripeClient.createCheckoutSession({
       orderId: order.id, listingId: listing.id, buyerId: buyer.id, sellerId: listing.seller_id,
       title: listing.title, amountPence: order.price_pence,
@@ -806,6 +826,9 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
       cancelUrl: `${base}/#/platnosc/anulowana?listingId=${encodeURIComponent(listing.id)}`,
       customerEmail: buyer.email,
       expiresAtSec: Math.floor((Date.now() + CHECKOUT_SESSION_MS) / 1000),
+      // Destination charge: sprzedawca dostaje cenę minus prowizję 10%.
+      destinationAccountId: connectReady ? seller.stripe_account_id : undefined,
+      applicationFeePence: connectReady ? order.commission_pence : undefined,
     });
     if (!session || !session.id || !session.url) {
       throw new HttpError(502, 'Stripe nie utworzył sesji płatności. Spróbuj ponownie.');
@@ -817,7 +840,19 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
         ? order.payment_due_at
         : new Date(Date.now() + CHECKOUT_SESSION_MS + 5 * 60 * 1000).toISOString(),
     }));
-    return { order: updated || { ...order, stripe_session_id: session.id }, url: session.url, sessionId: session.id };
+    // Oznacz rodzaj wypłaty przy zamówieniu (panel właściciela). Przed
+    // migracją Connect kolumny nie ma — wtedy pomijamy, sprzedaż działa.
+    let finalOrder = updated || { ...order, stripe_session_id: session.id };
+    try {
+      const marked = await store.update('orders', order.id, {
+        payout_type: connectReady ? 'automatyczna' : 'reczna',
+      });
+      if (marked) finalOrder = marked;
+    } catch (err) {
+      if (!isSchemaMissingError(err)) throw err;
+      finalOrder = { ...finalOrder, payout_type: connectReady ? 'automatyczna' : 'reczna' };
+    }
+    return { order: finalOrder, url: session.url, sessionId: session.id };
   }
 
   // Potwierdzenie opłaconej sesji Checkout (webhook albo powrót kupującego).
@@ -855,6 +890,86 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     publishableKey: stripeClient.publishableKey,
     webhookConfigured: stripeClient.webhookConfigured,
   }));
+
+  // --- Stripe Connect: automatyczne wypłaty sprzedawcom ---
+  // Konto Express (GB) + hostowany onboarding Stripe. Dopóki Dawid nie
+  // włączy Connect w panelu Stripe, onboarding zwraca czytelny błąd,
+  // a sprzedaż działa jak dotąd (wypłata ręczna).
+  const connectStatusView = (user, account) => ({
+    connected: !!user.stripe_account_id,
+    chargesEnabled: !!(account ? account.charges_enabled : user.stripe_charges_enabled),
+    payoutsEnabled: !!(account ? account.payouts_enabled : user.stripe_payouts_enabled),
+    detailsSubmitted: account ? !!account.details_submitted : null,
+    requirementsDue: account && account.requirements
+      ? (account.requirements.currently_due || []) : [],
+    commissionPercent: Math.round(COMMISSION_RATE * 100),
+    mode: stripeClient.mode,
+  });
+
+  async function saveConnectFlags(userId, account) {
+    return withConnectSchemaGuard(() => store.update('users', userId, {
+      stripe_account_id: account.id,
+      stripe_charges_enabled: !!account.charges_enabled,
+      stripe_payouts_enabled: !!account.payouts_enabled,
+    }));
+  }
+
+  function connectUnavailable(err) {
+    if (err && err.expose) return err;
+    const msg = String((err && err.message) || '');
+    if (/connect|platform|express|account.*permission|permission.*account/i.test(msg)) {
+      return new HttpError(503,
+        'Automatyczne wypłaty nie są jeszcze włączone. Właściciel musi włączyć Stripe Connect '
+        + 'w panelu Stripe (Settings → Connect) i upewnić się, że klucz API ma uprawnienia do kont Connect. '
+        + 'Sprzedaż działa bez zmian, wypłaty są na razie ręczne.');
+    }
+    return err;
+  }
+
+  route('POST', '/api/connect/onboard', async (req) => {
+    const user = await requireUser(req);
+    if (!stripeClient.enabled) throw new HttpError(503, 'Płatności Stripe nie są jeszcze podpięte.');
+    rateLimit(req, 'connectOnboard', 10, 60 * 60 * 1000);
+    if (!('stripe_account_id' in user)) throw connectSchemaUnavailable();
+    let accountId = user.stripe_account_id || null;
+    try {
+      if (!accountId) {
+        const account = await stripeClient.createConnectAccount({
+          email: user.email, userId: user.id, username: user.username,
+        });
+        if (!account || !account.id) throw new HttpError(502, 'Stripe nie utworzył konta wypłat. Spróbuj ponownie.');
+        accountId = account.id;
+        await saveConnectFlags(user.id, account);
+      }
+      const base = siteBaseUrl(req);
+      const link = await stripeClient.createAccountLink({
+        accountId,
+        refreshUrl: `${base}/#/moje`,
+        returnUrl: `${base}/#/wyplaty/sukces`,
+      });
+      if (!link || !link.url) throw new HttpError(502, 'Stripe nie utworzył linku do onboardingu. Spróbuj ponownie.');
+      return { url: link.url, accountId };
+    } catch (err) {
+      throw connectUnavailable(err);
+    }
+  });
+
+  route('GET', '/api/connect/status', async (req) => {
+    const user = await requireUser(req);
+    if (!('stripe_account_id' in user)) throw connectSchemaUnavailable();
+    if (!user.stripe_account_id || !stripeClient.enabled) {
+      return { ...connectStatusView(user, null), paymentsEnabled: stripeClient.enabled };
+    }
+    try {
+      const account = await stripeClient.retrieveAccount(user.stripe_account_id);
+      const updated = await saveConnectFlags(user.id, account);
+      return { ...connectStatusView(updated || user, account), paymentsEnabled: true };
+    } catch (err) {
+      // Connect jeszcze niewłączony / chwilowy błąd: pokaż zapisany stan.
+      if (err && err.expose) throw err;
+      return { ...connectStatusView(user, null), paymentsEnabled: true, refreshFailed: true };
+    }
+  });
 
   route('POST', '/api/orders', async (req, body) => {
     const user = await requireUser(req);
@@ -957,6 +1072,19 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
       const session = event.data.object;
       if (session.metadata && session.metadata.kind === 'parcel') await completePaidParcel(session);
       else await completePaidOrder(session);
+    }
+    // Konto Connect sprzedawcy zmieniło status (np. ukończony onboarding).
+    // Zdarzenie przychodzi z endpointu Connect (osobny sekret) albo —
+    // jeśli Dawid doda je do istniejącego webhooka — z tego samego URL.
+    if (event.type === 'account.updated' && event.data && event.data.object) {
+      const account = event.data.object;
+      const [seller] = await store.find('users', { stripe_account_id: account.id }).catch(() => []);
+      if (seller) {
+        await store.update('users', seller.id, {
+          stripe_charges_enabled: !!account.charges_enabled,
+          stripe_payouts_enabled: !!account.payouts_enabled,
+        }).catch((err) => { if (!isSchemaMissingError(err)) throw err; });
+      }
     }
     return { received: true };
   });
@@ -1360,8 +1488,11 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
         .reduce((s, o) => s + o.price_pence, 0),
       commissionPence: orders.filter((o) => PAID_ORDER_STATUSES.includes(o.status))
         .reduce((s, o) => s + o.commission_pence, 0),
-      // Wypłaty sprzedawcom są ręczne do czasu Stripe Connect.
-      payoutDuePence: orders.filter((o) => o.status === 'oplacone')
+      // Do ręcznej wypłaty tylko zamówienia bez automatycznego przelewu
+      // Connect (sprzedawca bez aktywnego konta wypłat).
+      payoutDuePence: orders.filter((o) => o.status === 'oplacone' && o.payout_type !== 'automatyczna')
+        .reduce((s, o) => s + (o.price_pence - o.commission_pence), 0),
+      payoutAutomaticPence: orders.filter((o) => o.status === 'oplacone' && o.payout_type === 'automatyczna')
         .reduce((s, o) => s + (o.price_pence - o.commission_pence), 0),
       paymentsEnabled: stripeClient.enabled,
       paymentsMode: stripeClient.mode,
@@ -1370,7 +1501,33 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
   route('GET', '/api/admin/users', async (req) => {
     await requireAdmin(req);
     const users = await store.all('users');
-    return { users: users.map((u) => ({ ...publicUser(u), email: u.email })) };
+    return {
+      users: users.map((u) => ({
+        ...publicUser(u), email: u.email,
+        connectConnected: !!u.stripe_account_id,
+        connectReady: sellerConnectReady(u),
+      })),
+    };
+  });
+  route('GET', '/api/admin/orders', async (req) => {
+    await requireAdmin(req);
+    const orders = await store.all('orders');
+    const users = new Map((await store.all('users')).map((u) => [u.id, u.username]));
+    const titles = new Map();
+    for (const o of orders) {
+      if (!titles.has(o.listing_id)) {
+        const l = await store.get('listings', o.listing_id);
+        titles.set(o.listing_id, l ? l.title : null);
+      }
+    }
+    const sorted = [...orders].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+    return {
+      orders: sorted.map((o) => ({
+        ...publicOrder(o, titles.get(o.listing_id)),
+        buyerName: users.get(o.buyer_id) || '',
+        sellerName: users.get(o.seller_id) || '',
+      })),
+    };
   });
   route('DELETE', '/api/admin/listings/:id', async (req, body, params) => {
     await requireAdmin(req);
