@@ -190,6 +190,71 @@ function bindFavs(root) {
 const errBox = (msg) => msg ? `<div class="err">${esc(msg)}</div>` : '';
 const loading = () => { app.innerHTML = '<p class="muted center pad">Ładowanie…</p>'; };
 
+/* ---------- Zgłaszanie i blokowanie (moderacja) ---------- */
+const REPORT_REASONS = {
+  oszustwo: 'Oszustwo / próba wyłudzenia',
+  nieodpowiednie_zdjecia: 'Nieodpowiednie zdjęcia',
+  spam: 'Spam / reklama',
+  obrazliwe_tresci: 'Obraźliwe treści',
+  zakazany_towar: 'Zakazany towar',
+  inne: 'Inne',
+};
+const moderationHtml = (blockName) => `
+  <div class="actions">
+    <button class="btn small ghost" id="reportBtn" type="button">⚠ Zgłoś</button>
+    ${blockName ? `<button class="btn small ghost" id="blockBtn" type="button">🚫 Zablokuj ${esc(blockName)}</button>` : ''}
+  </div>
+  <form id="reportForm" hidden>
+    <label>Powód zgłoszenia
+      <select name="reason" required>
+        ${Object.entries(REPORT_REASONS).map(([v, label]) => `<option value="${v}">${esc(label)}</option>`).join('')}
+      </select>
+    </label>
+    <label>Opis (opcjonalnie)
+      <textarea name="description" rows="3" maxlength="1000" placeholder="Co jest nie tak?"></textarea>
+    </label>
+    <div id="reportMsg"></div>
+    <p><button class="btn coral" type="submit">Wyślij zgłoszenie</button>
+    <button class="btn ghost" type="button" id="reportCancel">Anuluj</button></p>
+  </form>`;
+function bindModeration({ targetType, targetId, blockUserId, blockName, onBlocked }) {
+  const reportBtn = document.getElementById('reportBtn');
+  const form = document.getElementById('reportForm');
+  if (reportBtn && form) {
+    reportBtn.onclick = () => {
+      if (!requireLogin(location.hash)) return;
+      form.hidden = !form.hidden;
+    };
+    document.getElementById('reportCancel').onclick = () => { form.hidden = true; };
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const r = await api('/api/reports', {
+          method: 'POST',
+          body: { targetType, targetId, reason: fd.get('reason'), description: fd.get('description') },
+        });
+        form.hidden = true;
+        toast('⚠ ' + (r.message || 'Zgłoszenie wysłane. Dziękujemy!'));
+      } catch (err) {
+        document.getElementById('reportMsg').innerHTML = errBox(err.message);
+      }
+    };
+  }
+  const blockBtn = document.getElementById('blockBtn');
+  if (blockBtn && blockUserId) {
+    blockBtn.onclick = async () => {
+      if (!requireLogin(location.hash)) return;
+      if (!confirm(`Zablokować użytkownika ${blockName}?\n\nNie zobaczysz jego/jej ogłoszeń i nie będzie mógł/mogła do Ciebie pisać. Blokadę cofniesz w Moje konto.`)) return;
+      try {
+        const r = await api('/api/blocks', { method: 'POST', body: { userId: blockUserId } });
+        toast('🚫 ' + (r.message || 'Użytkownik zablokowany.'));
+        if (onBlocked) onBlocked();
+      } catch (err) { toast(err.message); }
+    };
+  }
+}
+
 /* ---------- Strona główna ---------- */
 async function viewHome(params) {
   const f = {
@@ -405,6 +470,7 @@ async function viewListing(id) {
         ${actionsHtml}
         ${me && me.role === 'admin' && !mine ? '<button class="btn danger" id="adminDelBtn">Usuń (admin)</button>' : ''}
       </div>
+      ${!mine && l.sellerId ? moderationHtml(l.sellerName) : ''}
       ${!mine && !sold && !l.isDemo ? `<p class="testnote">${SHIPPING_NOTE_BUYER}</p>` : ''}
       ${!auction && !mine && !sold && !l.isDemo ? `<p class="testnote">${paymentsNote(payCfg)}</p>` : ''}
       <div id="detailMsg"></div>
@@ -512,6 +578,13 @@ async function viewListing(id) {
       location.hash = '#/';
     } catch (err) { msg(errBox(err.message)); }
   };
+  if (!mine && l.sellerId) {
+    bindModeration({
+      targetType: 'listing', targetId: l.id,
+      blockUserId: l.sellerId, blockName: l.sellerName,
+      onBlocked: () => { location.hash = '#/'; },
+    });
+  }
 }
 
 /* ---------- Konto: logowanie / rejestracja ---------- */
@@ -763,6 +836,27 @@ async function viewMine() {
       <label>O mnie<textarea name="bio" rows="3" maxlength="300" placeholder="Kilka słów o Tobie…">${esc(me.bio || '')}</textarea></label>
       <p><button class="btn" type="submit">Zapisz profil</button></p>
     </form>
+  </section>
+  <section class="panel" style="margin-left:0">
+    <h2>🚫 Zablokowani użytkownicy</h2>
+    <div id="blocksBox"><p class="muted">Ładowanie…</p></div>
+  </section>
+  <section class="panel" style="margin-left:0">
+    <h2>🗑 Usuń konto</h2>
+    <p class="muted">Usunięcie konta jest <strong>nieodwracalne</strong>. Znikną: Twoje konto,
+    ogłoszenia ze zdjęciami, ulubione i wiadomości czatu, a logowanie przestanie działać.
+    Zamówienia zachowamy wyłącznie w formie zanonimizowanej (bez danych osobowych)
+    ze względów księgowych. Szczegóły: <a href="https://kopciuszek.co.uk/usun-konto">kopciuszek.co.uk/usun-konto</a>.</p>
+    <div id="deleteMsg"></div>
+    <form id="deleteForm">
+      <label>Hasło do konta (potwierdzenie)
+        <input name="password" type="password" autocomplete="current-password" required>
+      </label>
+      ${me.role === 'admin' ? `<label>To konto właściciela — wpisz dodatkowo dokładnie swoją nazwę użytkownika (${esc(me.username)})
+        <input name="confirmUsername" autocomplete="off" required>
+      </label>` : ''}
+      <p><button class="btn danger" type="submit">Usuń konto na zawsze</button></p>
+    </form>
   </section>`;
   bindFavs(app);
   initPayoutsBox();
@@ -776,6 +870,49 @@ async function viewMine() {
       toast('Profil zapisany.');
     } catch (err) { document.getElementById('profileMsg').innerHTML = errBox(err.message); }
   };
+  initBlocksBox();
+  document.getElementById('deleteForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    if (!confirm('Na pewno usunąć konto na zawsze?\n\nOgłoszenia, zdjęcia, ulubione i wiadomości znikną, a logowanie przestanie działać. Tej operacji nie da się cofnąć.')) return;
+    try {
+      const r = await api('/api/me', {
+        method: 'DELETE',
+        body: { password: fd.get('password'), confirmUsername: fd.get('confirmUsername') || undefined },
+      });
+      setAuth('', null);
+      toast('🗑 ' + (r.message || 'Konto zostało usunięte.'));
+      location.hash = '#/';
+      route();
+    } catch (err) {
+      document.getElementById('deleteMsg').innerHTML = errBox(err.message);
+    }
+  };
+}
+
+async function initBlocksBox() {
+  const box = document.getElementById('blocksBox');
+  if (!box) return;
+  let blocks;
+  try { blocks = (await api('/api/blocks')).blocks; }
+  catch (err) { box.innerHTML = errBox(err.message); return; }
+  if (!blocks.length) {
+    box.innerHTML = '<p class="muted">Nikogo nie zablokowałeś/zablokowałaś. Użytkownika zablokujesz przy jego ogłoszeniu albo w czacie.</p>';
+    return;
+  }
+  box.innerHTML = `<div class="list">${blocks.map((b) => `
+    <div class="rowitem"><div class="grow"><strong>${esc(b.username)}</strong>
+      <div class="sub">zablokowano ${datePl(b.createdAt)}</div></div>
+      <button class="btn small ghost" data-unblock="${esc(b.userId)}">Odblokuj</button></div>`).join('')}</div>`;
+  box.querySelectorAll('[data-unblock]').forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        await api('/api/blocks/' + encodeURIComponent(btn.dataset.unblock), { method: 'DELETE' });
+        toast('Odblokowano użytkownika.');
+        initBlocksBox();
+      } catch (err) { toast(err.message); }
+    };
+  });
 }
 
 /* ---------- Wypłaty Stripe Connect ---------- */
@@ -913,9 +1050,18 @@ async function viewSeller(username) {
     app.innerHTML = `<section class="hero"><h1>${esc(s.username)}</h1>
       <p>${esc(s.city || '')}${s.memberSince ? ' · na KOPciuszku od ' + datePl(s.memberSince) : ''} · sprzedanych: ${data.soldCount}</p>
       ${s.bio ? `<p>${esc(s.bio)}</p>` : ''}</section>
+      ${data.blocked ? '<div class="err">🚫 Zablokowałeś/zablokowałaś tego użytkownika — jego/jej ogłoszenia są ukryte. Blokadę cofniesz w Moje konto.</div>' : ''}
+      ${s.id && (!me || me.id !== s.id) ? moderationHtml(data.blocked ? null : s.username) : ''}
       <h2>Ogłoszenia sprzedawcy (${data.listings.length})</h2>
       ${data.listings.length ? `<div class="grid">${data.listings.map(cardHtml).join('')}</div>` : '<p class="muted">Brak aktywnych ogłoszeń.</p>'}`;
     bindFavs(app);
+    if (s.id && (!me || me.id !== s.id)) {
+      bindModeration({
+        targetType: 'user', targetId: s.id,
+        blockUserId: data.blocked ? null : s.id, blockName: s.username,
+        onBlocked: () => viewSeller(username),
+      });
+    }
   } catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}<p><a href="#/">← Wróć</a></p></div>`; }
 }
 
@@ -946,9 +1092,13 @@ async function viewThread(id) {
   const renderMsgs = (messages) => messages.length
     ? messages.map((m) => `<div class="msg ${m.sender_id === me.id ? 'mine' : ''}">${esc(m.body).replace(/\n/g, '<br>')}<small>${timePl(m.created_at)}</small></div>`).join('')
     : '<p class="muted center">Brak wiadomości. Przywitaj się! 👋</p>';
+  const other = data.otherUser || { id: null, username: '' };
   app.innerHTML = `
   <section class="panel wide">
     <p><a href="#/czat">← Wszystkie rozmowy</a> · <a href="#/ogloszenie/${data.thread.listing_id}">Zobacz ogłoszenie</a></p>
+    <h2>Rozmowa z ${esc(other.username)}${data.listingTitle ? ' · ' + esc(data.listingTitle) : ''}</h2>
+    ${data.blocked ? '<div class="err">🚫 Blokada jest aktywna — nie możecie do siebie pisać. Blokadę cofniesz w Moje konto.</div>' : ''}
+    ${other.id ? moderationHtml(other.username) : ''}
     <div class="chatbox" id="chatbox">${renderMsgs(data.messages)}</div>
     <div id="chatMsg"></div>
     <form class="chatform" id="chatForm">
@@ -958,6 +1108,13 @@ async function viewThread(id) {
   </section>`;
   const box = document.getElementById('chatbox');
   box.scrollTop = box.scrollHeight;
+  if (other.id) {
+    bindModeration({
+      targetType: 'thread', targetId: data.thread.id,
+      blockUserId: other.id, blockName: other.username,
+      onBlocked: () => viewThread(id),
+    });
+  }
   const refresh = async () => {
     try {
       const fresh = await api('/api/threads/' + encodeURIComponent(id) + '/messages');
@@ -1379,9 +1536,10 @@ async function viewAdmin() {
   if (me.role !== 'admin') { app.innerHTML = '<div class="panel"><div class="err">Panel właściciela jest tylko dla administratora.</div></div>'; return; }
   loading();
   try {
-    const [ov, users, listings, adminOrders] = await Promise.all([
+    const [ov, users, listings, adminOrders, adminReports] = await Promise.all([
       api('/api/admin/overview'), api('/api/admin/users'), api('/api/listings?sort=newest'),
       api('/api/admin/orders').catch(() => ({ orders: [] })),
+      api('/api/admin/reports').catch((err) => ({ reports: [], error: err.message })),
     ]);
     app.innerHTML = `
     <section class="hero"><h1>Panel właściciela</h1><p>Witaj, ${esc(me.username)}. Tu widzisz wszystkich użytkowników i ogłoszenia. Płatności Stripe: ${ov.paymentsEnabled ? (ov.paymentsMode === 'live' ? 'LIVE (prawdziwe pieniądze)' : 'tryb testowy') : 'niepodpięte (zamówienia testowe)'}.</p></section>
@@ -1396,9 +1554,23 @@ async function viewAdmin() {
       <div class="stat"><b>${gbp(ov.commissionPence)}</b>prowizja 10%</div>
       <div class="stat"><b>${gbp(ov.payoutDuePence || 0)}</b>do wypłaty sprzedawcom (ręcznie)</div>
       <div class="stat"><b>${gbp(ov.payoutAutomaticPence || 0)}</b>wypłacone automatycznie (Connect)</div>
+      <div class="stat"><b>${ov.reportsNew == null ? '—' : ov.reportsNew}</b>nowych zgłoszeń ⚠</div>
     </div>
     <div id="adminMsg"></div>
     ${ov.listingsDemo ? '<p><button class="btn ghost" id="removeDemo">Usuń ogłoszenia przykładowe</button></p>' : ''}
+    <h2>⚠ Zgłoszenia (${adminReports.reports.length})</h2>
+    ${adminReports.error ? errBox(adminReports.error) : ''}
+    ${adminReports.reports.length ? `<div class="list">${adminReports.reports.map((rep) => `
+      <div class="rowitem"><div class="grow">
+        <strong>${rep.status === 'nowe' ? '🆕' : '✅'} ${esc(REPORT_REASONS[rep.reason] || rep.reason)}</strong>
+        <div class="sub">${timePl(rep.createdAt)} · zgłosił(a): ${esc(rep.reporterName)} · dotyczy: ${esc(rep.targetUserName || '—')}${rep.listingTitle ? ' · ogłoszenie: ' + esc(rep.listingTitle) : ''} · status: ${esc(rep.status)}</div>
+        ${rep.description ? `<div>${esc(rep.description)}</div>` : ''}
+      </div>
+      ${rep.listingId ? `<a class="btn small ghost" href="#/ogloszenie/${rep.listingId}">Ogłoszenie</a>
+      <button class="btn small danger" data-report-del-listing="${rep.listingId}">Usuń ogłoszenie</button>` : ''}
+      <button class="btn small ${rep.status === 'nowe' ? 'coral' : 'ghost'}" data-report-status="${rep.id}" data-next="${rep.status === 'nowe' ? 'zalatwione' : 'nowe'}">${rep.status === 'nowe' ? 'Oznacz załatwione' : 'Oznacz nowe'}</button>
+      </div>`).join('')}</div>`
+      : '<p class="muted">Brak zgłoszeń. 🎉</p>'}
     <h2>Użytkownicy (${users.users.length})</h2>
     <div class="panel wide" style="margin-left:0;overflow-x:auto"><table>
       <tr><th>Nazwa</th><th>Email</th><th>Miasto</th><th>Rola</th><th>Wypłaty</th><th>Od</th></tr>
@@ -1418,6 +1590,26 @@ async function viewAdmin() {
     <h2>Aktywne ogłoszenia (${listings.listings.length})</h2>
     ${listings.listings.length ? `<div class="grid">${listings.listings.map(cardHtml).join('')}</div>` : '<p class="muted">Brak ogłoszeń.</p>'}`;
     bindFavs(app);
+    app.querySelectorAll('[data-report-status]').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api('/api/admin/reports/' + encodeURIComponent(btn.dataset.reportStatus),
+            { method: 'PUT', body: { status: btn.dataset.next } });
+          toast('Zgłoszenie zaktualizowane.');
+          route();
+        } catch (err) { document.getElementById('adminMsg').innerHTML = errBox(err.message); }
+      };
+    });
+    app.querySelectorAll('[data-report-del-listing]').forEach((btn) => {
+      btn.onclick = async () => {
+        if (!confirm('Usunąć zgłoszone ogłoszenie na zawsze?')) return;
+        try {
+          await api('/api/admin/listings/' + encodeURIComponent(btn.dataset.reportDelListing), { method: 'DELETE' });
+          toast('Ogłoszenie usunięte.');
+          route();
+        } catch (err) { document.getElementById('adminMsg').innerHTML = errBox(err.message); }
+      };
+    });
     const rd = document.getElementById('removeDemo');
     if (rd) rd.onclick = async () => {
       if (!confirm('Usunąć wszystkie ogłoszenia przykładowe?')) return;
