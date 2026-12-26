@@ -48,9 +48,11 @@ przeniesiemy je do Supabase Storage.
 | `POST /api/orders` | „Kup teraz”: ze Stripe tworzy zamówienie oczekujące + sesję Checkout (`checkoutUrl`), bez kluczy zamówienie testowe; prowizja 10% | tak |
 | `POST /api/orders/:id/checkout` | sesja Stripe Checkout dla zamówienia oczekującego (np. wygrana aukcja) | tak (kupujący) |
 | `POST /api/checkout/verify` | weryfikacja sesji Checkout po powrocie ze Stripe | tak |
-| `POST /api/stripe/webhook` | webhook Stripe (`checkout.session.completed`, podpis HMAC) | Stripe |
+| `POST /api/stripe/webhook` | webhook Stripe (`checkout.session.completed`, `account.updated`, podpis HMAC) | Stripe |
 | `GET /api/payments/config` | czy płatności Stripe są podpięte i w jakim trybie | — |
-| `GET /api/orders` | moje zakupy i sprzedaże (też wygrane aukcje) | tak |
+| `POST /api/connect/onboard` | konto wypłat Stripe Connect Express (GB) + link do onboardingu | tak |
+| `GET /api/connect/status` | status konta wypłat (odświeżany ze Stripe) | tak |
+| `GET /api/orders` | moje zakupy i sprzedaże (też wygrane aukcje, rodzaj wypłaty) | tak |
 | `POST /api/listings` z `saleType: "aukcja"`, `auctionDurationDays: 1\|3\|5\|7` | wystaw aukcję (cena = wywoławcza) | tak |
 | `POST /api/listings/:id/bids` | licytuj (`amountPence` albo `amountGbp`) | tak |
 | `POST /api/parcel-assistant` | asystent paczek: kategorie, pakowanie, cło, przykładowe ceny | — |
@@ -61,7 +63,7 @@ przeniesiemy je do Supabase Storage.
 | `POST /api/parcels/verify` | weryfikacja sesji Stripe za paczkę po powrocie + rezerwacja etykiety | tak |
 | `GET /api/parcels`, `GET /api/parcels/:id` | moje paczki, status, link etykiety PDF, śledzenie | tak (właściciel) |
 | `POST /api/parcel2go/webhook` | webhooki Parcel2Go (Booking/Tracking, podpis Standard Webhooks) | Parcel2Go |
-| `GET /api/admin/overview`, `GET /api/admin/users` | panel właściciela | admin |
+| `GET /api/admin/overview`, `GET /api/admin/users`, `GET /api/admin/orders` | panel właściciela (też rodzaj wypłaty) | admin |
 | `DELETE /api/admin/listings/:id`, `POST /api/admin/remove-demo` | moderacja | admin |
 
 Bezpieczeństwo: hasła tylko jako hash scrypt, token JWT, walidacja
@@ -93,12 +95,11 @@ idempotentne. Zwycięzca aukcji ma **48 godzin** na zapłatę (przycisk
 zamówienie dostaje status `niezaplacone`, a rzecz trzeba wystawić
 ponownie ręcznie (brak automatycznej odsprzedaży w tej wersji).
 
-Prowizja platformy to 10%. **Ograniczenie tej wersji:** pieniądze
-trafiają na konto Stripe właściciela (Dawida) — nie ma jeszcze
-Stripe Connect, więc wypłaty sprzedawcom są **ręczne**. Kwota do
-wypłaty (cena − prowizja) jest widoczna w zamówieniach sprzedawcy
-i w panelu właściciela. Automatyczne wypłaty do sprzedawców
-wymagają kont Stripe Connect dla sprzedawców (osobny etap).
+Prowizja platformy to 10%. Sprzedawca z aktywnym kontem Stripe
+Connect dostaje swoją część automatycznie (sekcja poniżej);
+sprzedawca bez konta — wypłata **ręczna** od właściciela. Kwota do
+wypłaty (cena − prowizja) i rodzaj wypłaty są widoczne w zamówieniach
+sprzedawcy i w panelu właściciela.
 
 ### Kroki dla Dawida (jednorazowo)
 
@@ -126,6 +127,81 @@ wymagają kont Stripe Connect dla sprzedawców (osobny etap).
    Dopiero potem podmień klucze na live.
 
 
+
+## Automatyczne wypłaty sprzedawcom (Stripe Connect)
+
+Model: **Connect Express + destination charges**. Sprzedawca w sekcji
+„Wypłaty” (Moje konto) klika „Połącz konto wypłat Stripe” i przechodzi
+hostowany onboarding Stripe (dane osobowe, konto bankowe, weryfikacja
+tożsamości — KOPciuszek tych danych nie widzi). Po ukończeniu
+(`charges_enabled` i `payouts_enabled`) każda sprzedaż tego sprzedawcy
+— „Kup teraz” i wygrana aukcja — idzie przez Checkout z
+`transfer_data[destination]` na jego konto i `application_fee_amount`
+= 10% ceny (prowizja Dawida). Sprzedawca dostaje cenę minus 10%,
+automatycznie, według harmonogramu wypłat Stripe (zwykle kilka dni
+roboczych; pierwsze wypłaty mogą być dłużej wstrzymane przez Stripe).
+Sprzedawca **bez** aktywnego konta sprzedaje jak dotąd: pieniądze
+trafiają do Dawida, wypłata ręczna. Rodzaj wypłaty (`automatyczna` /
+`reczna`) zapisuje się przy zamówieniu i widać go w zamówieniach
+i panelu właściciela. Dopóki Dawid nie włączy Connect w panelu Stripe,
+przycisk onboardingu zwraca czytelny błąd po polsku, a sprzedaż działa
+bez zmian.
+
+Konsekwencje finansowe modelu destination charges (ważne):
+
+- **Opłaty Stripe** (np. ok. 1,5% + 20p za kartę UK) ponosi platforma,
+  czyli Dawid — schodzą z jego salda Stripe osobno, więc z prowizji
+  10% zostaje mu 10% minus opłata Stripe. Sprzedawca dostaje pełne
+  90% ceny.
+- **Zwroty:** zwrot kupującemu obciąża najpierw saldo platformy.
+  Żeby odzyskać część sprzedawcy, przy zwrocie w panelu Stripe trzeba
+  zaznaczyć cofnięcie transferu (`reverse_transfer`), a zwrot prowizji
+  (`refund_application_fee`) jest możliwy tylko razem z cofnięciem
+  transferu. Bez tego sprzedawca zatrzymuje swoje 90%, a Dawid zwraca
+  całość z własnego salda. Aplikacja nie robi zwrotów automatycznie.
+- **Chargebacki (spory kartowe):** przy destination charges platforma
+  jest odpowiedzialna wobec Stripe — sporna kwota i opłata za spór
+  schodzą z salda Dawida, a odzyskanie od sprzedawcy wymaga cofnięcia
+  transferu i zależy od salda na koncie sprzedawcy. Regulamin
+  KOPciuszka powinien przerzucać tę odpowiedzialność na sprzedawcę.
+- Konto Express może zostać ograniczone przez Stripe (braki w
+  weryfikacji) — wtedy flagi gasną przez webhook `account.updated`
+  i kolejne sprzedaże wracają do wypłaty ręcznej.
+
+### Kroki dla Dawida (jednorazowo)
+
+1. **Migracja bazy:** Supabase → SQL Editor → New query → wklej blok
+   „MIGRACJA: Stripe Connect” z końca `db/schema.sql` → Run.
+2. **Włącz Connect:** panel Stripe → **Settings → Connect** (albo
+   **Connect → Get started**) → zaakceptuj warunki Connect dla
+   platformy, ustaw nazwę/branding KOPciuszek UK (sprzedawcy widzą ją
+   w onboardingu) i wybierz konta **Express**. Bez tego kroku
+   onboarding sprzedawców zwraca błąd.
+3. **Uprawnienia klucza:** obecny ograniczony klucz `rk_live_…`
+   (szablon „One-off payments”) może nie mieć uprawnień do kont
+   Connect. Jeśli onboarding zwraca błąd uprawnień, utwórz w
+   **Developers → API keys** nowy ograniczony klucz z uprawnieniami
+   do kont Connect (Accounts: write, Account Links: write, Checkout
+   Sessions: write) i podmień `STRIPE_SECRET_KEY` w Railway.
+   Wartości wklejasz sam, nigdy na czacie.
+4. **Webhook kont połączonych:** zdarzenia kont Express (m.in.
+   `account.updated`) Stripe wysyła **osobnym endpointem Connect**
+   z własnym sekretem. Panel Stripe → **Developers → Webhooks** →
+   **Add endpoint** → zaznacz **„Listen to events on Connected
+   accounts”** → ten sam URL:
+   `https://kopciuszek-uk-server-production.up.railway.app/api/stripe/webhook`,
+   zdarzenie **`account.updated`** → Signing secret (`whsec_…`)
+   wklej do Railway jako `STRIPE_CONNECT_WEBHOOK_SECRET`.
+   (Istniejący webhook `checkout.session.completed` zostaje bez zmian;
+   serwer weryfikuje podpisy obu sekretów.) Bez tego kroku status
+   konta odświeża się przy otwarciu sekcji „Wypłaty”, więc funkcja
+   działa, tylko wolniej reaguje na zmiany.
+5. **Test:** załóż testowe konto sprzedawcy na KOPciuszku, połącz
+   konto wypłat (w trybie testowym Stripe dane testowe; na live
+   prawdziwe dane i konto bankowe), wystaw ogłoszenie i kup je z
+   drugiego konta. Sprawdź w panelu Stripe, czy powstał transfer do
+   sprzedawcy i application fee 10%, a w panelu właściciela, czy
+   zamówienie ma wypłatę „automatyczna”.
 
 ## Prawdziwe paczki UK → Polska (Parcel2Go)
 
@@ -180,7 +256,7 @@ cd kopciuszek-uk-server
 JWT_SECRET=losowy-sekret-min-16-znakow SEED_DEMO=true \
 ADMIN_EMAIL=twoj@email ADMIN_PASSWORD=mocne-haslo npm start
 # serwer: http://localhost:3000/health
-npm test   # test end-to-end: 115 sprawdzeń, SQLite w pamięci, mock Stripe i Parcel2Go
+npm test   # test end-to-end: 134 sprawdzenia, SQLite w pamięci, mock Stripe i Parcel2Go
 ```
 
 ## Wdrożenie krok po kroku (robi Dawid, ok. 15 minut, koszt 0 zł)
