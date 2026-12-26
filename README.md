@@ -405,3 +405,20 @@ czas wysyłki, śledzenie, etykietę, zakazane przedmioty, wymiary/wagę
 i zwroty; poza zakresem uczciwie mówi, że tego jeszcze nie wie.
 Ceny przewoźników są **przykładowe/testowe** — prawdziwe ceny, etykiety
 i śledzenie wymagają umowy z przewoźnikiem lub pośrednikiem.
+
+## Moderacja i usuwanie konta (Google Play, dodane 26.12.2026)
+
+- **Usuwanie konta**: `DELETE /api/me` z hasłem (konto właściciela wymaga
+  dodatkowo wpisania nazwy użytkownika). Konto, ogłoszenia, zdjęcia, ulubione
+  i czaty znikają; zamówienia zostają zanonimizowane księgowo; stary token
+  przestaje działać. Publiczna instrukcja: `/usun-konto`.
+- **Zgłaszanie**: `POST /api/reports` (ogłoszenie/użytkownik/rozmowa/wiadomość,
+  powód + opis); zgłoszenia w Panelu właściciela
+  (`GET/PUT /api/admin/reports`), z usuwaniem ogłoszenia.
+- **Blokowanie**: `POST/GET/DELETE /api/blocks`; zablokowany nie może pisać
+  do blokującego ani kupować/licytować jego ogłoszeń, a jego ogłoszenia są
+  ukryte dla blokującego.
+- **Polityka prywatności**: `/prywatnosc` (link w stopce strony i aplikacji).
+- **Migracja**: sekcja „MIGRACJA: moderacja i usuwanie konta” w
+  `db/schema.sql` (tabele `reports`, `blocks`, kolumna `users.deleted_at`).
+  Przed migracją zgłaszanie/blokowanie zwraca czytelny 503, reszta działa.
