@@ -1,6 +1,7 @@
 'use strict';
 /* KOPciuszek UK — frontend połączony z API serwera (ten sam adres co strona).
-   Token JWT w localStorage. Płatności testowe — bez prawdziwych pieniędzy. */
+   Token JWT w localStorage. Płatności Stripe Checkout, gdy serwer ma klucze;
+   bez kluczy zamówienia testowe jak dotąd. */
 const API = new URLSearchParams(location.search).get('api')
   || (location.protocol.startsWith('http') ? '' : 'https://kopciuszek-uk-server-production.up.railway.app');
 const app = document.getElementById('app');
@@ -74,6 +75,25 @@ async function api(path, opts = {}) {
   }
   return data;
 }
+let paymentsCfg = null;
+async function paymentsConfig() {
+  if (paymentsCfg) return paymentsCfg;
+  try { paymentsCfg = await api('/api/payments/config'); }
+  catch { paymentsCfg = { enabled: false, mode: null }; }
+  return paymentsCfg;
+}
+const paymentsNote = (cfg) => !cfg || !cfg.enabled
+  ? '⚠ Zakup testowy — nie pobieramy prawdziwych pieniędzy i nic nie jest wysyłane.'
+  : cfg.mode === 'live'
+    ? '🔒 Bezpieczna płatność Stripe (karta, Apple Pay, Google Pay).'
+    : '🧪 Płatność testowa Stripe — użyj karty 4242 4242 4242 4242, prawdziwe pieniądze nie są pobierane.';
+async function startCheckout(orderId, btn) {
+  const r = await api('/api/orders/' + encodeURIComponent(orderId) + '/checkout', { method: 'POST', body: {} });
+  if (r.checkoutUrl) { location.href = r.checkoutUrl; return true; }
+  if (btn) { btn.disabled = false; }
+  return false;
+}
+
 function setAuth(newToken, user) {
   token = newToken || ''; me = user || null;
   if (token) { localStorage.setItem('kop_token', token); localStorage.setItem('kop_user', JSON.stringify(me)); }
@@ -239,6 +259,7 @@ async function viewListing(id) {
   if (auctionTimer) { clearInterval(auctionTimer); auctionTimer = null; }
   loading();
   let l;
+  const payCfg = await paymentsConfig();
   try { l = (await api('/api/listings/' + encodeURIComponent(id))).listing; }
   catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}<p><a href="#/">← Wróć do ogłoszeń</a></p></div>`; return; }
   const mine = me && l.sellerId === me.id;
@@ -259,12 +280,23 @@ async function viewListing(id) {
   /* Panel aukcji: licytacja / wynik / informacje */
   let auctionPanel = '';
   if (auction && ended) {
+    const vo = l.viewerOrder;
+    const iWon = vo && ['oczekuje_platnosci', 'oplacone', 'niezaplacone'].includes(vo.status);
     auctionPanel = `<div class="auction-panel ended">
       <h2>🔨 Aukcja zakończona</h2>
       ${l.winnerName && hasBid
         ? `<p class="auction-result">🏆 Aukcję wygrał(a) <strong>${esc(l.winnerName)}</strong> za <strong>${gbp(l.currentBidPence)}</strong>.</p>`
         : '<p class="auction-result">Aukcja zakończyła się bez ofert — nikt nie licytował.</p>'}
-      <p class="testnote">⚠ Płatność za wygraną aukcję jest na razie TESTOWA — nie pobieramy prawdziwych pieniędzy i nic nie jest wysyłane. Prawdziwe płatności (Stripe) wkrótce.</p>
+      ${iWon && vo.status === 'oczekuje_platnosci' ? `
+        <p>🎉 Wygrałeś/wygrałaś tę aukcję! Zapłać <strong>${gbp(vo.pricePence)}</strong>${vo.paymentDueAt ? ' do <strong>' + timePl(vo.paymentDueAt) + '</strong> (48 godzin od zakończenia)' : ''}.</p>
+        <div id="payMsg"></div>
+        <p><button class="btn coral" id="payAuctionBtn">Zapłać kartą ${gbp(vo.pricePence)}</button></p>
+        <p class="testnote">${paymentsNote(payCfg)}</p>`
+      : iWon && vo.status === 'oplacone' ? '<p class="okbox">✅ Opłacone — dziękujemy! Sprzedawca wyśle rzecz po ustaleniu na czacie.</p>'
+      : iWon && vo.status === 'niezaplacone' ? '<p class="err">Termin zapłaty minął, zamówienie oznaczono jako niezapłacone.</p>'
+      : `<p class="testnote">${payCfg.enabled
+          ? 'Zwycięzca aukcji płaci przez Stripe w ciągu 48 godzin od zakończenia.'
+          : '⚠ Płatność za wygraną aukcję jest na razie TESTOWA — nie pobieramy prawdziwych pieniędzy i nic nie jest wysyłane.'}</p>`}
     </div>`;
   } else if (auction && mine) {
     auctionPanel = `<div class="auction-panel">
@@ -272,7 +304,7 @@ async function viewListing(id) {
       <p class="muted">Nie możesz licytować własnego ogłoszenia. ${hasBid
         ? `Aktualnie prowadzi <strong>${esc(l.highestBidderName || '—')}</strong> z ofertą ${gbp(l.currentBidPence)}.`
         : 'Na razie brak ofert — udostępnij ogłoszenie znajomym!'}</p>
-      <p class="testnote">⚠ Płatność po zakończeniu aukcji jest na razie testowa.</p>
+      <p class="testnote">${payCfg.enabled ? 'Zwycięzca zapłaci przez Stripe w 48 godzin; wypłatę otrzymasz od właściciela po zapłacie.' : '⚠ Płatność po zakończeniu aukcji jest na razie testowa.'}</p>
     </div>`;
   } else if (auction && l.isDemo) {
     auctionPanel = `<div class="auction-panel">
@@ -284,7 +316,7 @@ async function viewListing(id) {
       <h2>🔨 Chcesz licytować?</h2>
       <p class="muted">Zaloguj się albo załóż konto, żeby złożyć ofertę. Aktualna oferta: <strong>${hasBid ? gbp(l.currentBidPence) : 'brak — cena wywoławcza ' + gbp(l.pricePence)}</strong>.</p>
       <p><a class="btn coral" href="#/konto?next=${encodeURIComponent(location.hash)}">Zaloguj się i licytuj</a></p>
-      <p class="testnote">⚠ Licytacja i płatność są na razie testowe — bez prawdziwych pieniędzy.</p>
+      <p class="testnote">${payCfg.enabled ? 'Wygrywając, płacisz przez Stripe w ciągu 48 godzin.' : '⚠ Licytacja i płatność są na razie testowe — bez prawdziwych pieniędzy.'}</p>
     </div>`;
   } else if (auction) {
     const minNext = l.minNextBidPence != null ? l.minNextBidPence : l.pricePence;
@@ -302,7 +334,7 @@ async function viewListing(id) {
         </label>
         <button class="btn coral" type="submit" id="bidBtn">Licytuj 🔨</button>
       </form>
-      <p class="testnote">⚠ Licytacja testowa — wygrywając, nie płacisz prawdziwych pieniędzy. Prawdziwe płatności (Stripe) wkrótce.</p>
+      <p class="testnote">${payCfg.enabled ? 'Wygrywając, płacisz przez Stripe w ciągu 48 godzin od zakończenia aukcji.' : '⚠ Licytacja testowa — wygrywając, nie płacisz prawdziwych pieniędzy.'}</p>
     </div>`;
   }
 
@@ -326,7 +358,7 @@ async function viewListing(id) {
          <button class="btn ghost" id="favBtn">${l.favourite ? '♥ W ulubionych' : '♡ Do ulubionych'}</button>`
       : sold ? '<button class="btn" disabled>Sprzedane</button>'
       : l.isDemo ? '<button class="btn" disabled>Przykład — nie na sprzedaż</button>'
-      : `<button class="btn coral" id="buyBtn">Kup teraz (test)</button>
+      : `<button class="btn coral" id="buyBtn">${payCfg.enabled ? 'Zapłać kartą ' + gbp(l.pricePence) : 'Kup teraz (test)'}</button>
          <button class="btn ghost" id="chatBtn">Napisz do sprzedawcy</button>
          <button class="btn ghost" id="favBtn">${l.favourite ? '♥ W ulubionych' : '♡ Do ulubionych'}</button>`;
 
@@ -369,7 +401,7 @@ async function viewListing(id) {
         ${actionsHtml}
         ${me && me.role === 'admin' && !mine ? '<button class="btn danger" id="adminDelBtn">Usuń (admin)</button>' : ''}
       </div>
-      ${!auction && !mine && !sold && !l.isDemo ? '<p class="testnote">⚠ Zakup testowy — nie pobieramy prawdziwych pieniędzy i nic nie jest wysyłane. Prawdziwe płatności (Stripe) wkrótce.</p>' : ''}
+      ${!auction && !mine && !sold && !l.isDemo ? `<p class="testnote">${paymentsNote(payCfg)}</p>` : ''}
       <div id="detailMsg"></div>
     </div>
   </section>
@@ -418,17 +450,35 @@ async function viewListing(id) {
     }
   };
 
+  const payAuction = document.getElementById('payAuctionBtn');
+  if (payAuction) payAuction.onclick = async () => {
+    if (!requireLogin(location.hash)) return;
+    payAuction.disabled = true; payAuction.textContent = 'Przekierowanie do Stripe…';
+    try { await startCheckout(l.viewerOrder.id, payAuction); }
+    catch (err) {
+      document.getElementById('payMsg').innerHTML = errBox(err.message);
+      payAuction.disabled = false; payAuction.textContent = 'Zapłać kartą ' + gbp(l.viewerOrder.pricePence);
+    }
+  };
+
   const buy = document.getElementById('buyBtn');
   if (buy) buy.onclick = async () => {
     if (!requireLogin(location.hash)) return;
-    if (!confirm(`Kupujesz testowo „${l.title}” za ${gbp(l.pricePence)}.\n\nTo zakup TESTOWY: pieniądze nie zostaną pobrane, a rzecz nie zostanie wysłana. Kontynuować?`)) return;
+    const confirmText = payCfg.enabled && payCfg.mode === 'live'
+      ? `Kupujesz „${l.title}” za ${gbp(l.pricePence)}.\n\nPrzejdziesz do bezpiecznej płatności Stripe. Kontynuować?`
+      : payCfg.enabled
+        ? `Kupujesz testowo „${l.title}” za ${gbp(l.pricePence)} przez Stripe (karta testowa 4242 4242 4242 4242).\n\nPrawdziwe pieniądze nie zostaną pobrane. Kontynuować?`
+        : `Kupujesz testowo „${l.title}” za ${gbp(l.pricePence)}.\n\nTo zakup TESTOWY: pieniądze nie zostaną pobrane, a rzecz nie zostanie wysłana. Kontynuować?`;
+    if (!confirm(confirmText)) return;
+    const label = buy.textContent;
     buy.disabled = true; buy.textContent = 'Przetwarzanie…';
     try {
       const r = await api('/api/orders', { method: 'POST', body: { listingId: l.id } });
+      if (r.checkoutUrl) { location.href = r.checkoutUrl; return; }
       msg(`<div class="okbox">✅ Zamówienie testowe przyjęte (${gbp(r.order.price_pence)}). ${esc(r.message || '')}
         <br><a href="#/zamowienia">Zobacz moje zamówienia</a></div>`);
       buy.textContent = 'Kupione (test)';
-    } catch (err) { msg(errBox(err.message)); buy.disabled = false; buy.textContent = 'Kup teraz (test)'; }
+    } catch (err) { msg(errBox(err.message)); buy.disabled = false; buy.textContent = label; }
   };
   const chat = document.getElementById('chatBtn');
   if (chat) chat.onclick = async () => {
@@ -721,25 +771,79 @@ async function viewOrders() {
   if (!requireLogin(location.hash)) return;
   loading();
   try {
+    const payCfg = await paymentsConfig();
     const { orders } = await api('/api/orders');
     const sorted = [...orders].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
-    const orderLabel = (o) => {
-      const mine = o.buyer_id === me.id;
-      if (o.status === 'aukcja_testowe_oplacone') return mine ? '🏆 wygrana aukcja (test)' : '🔨 sprzedaż z aukcji (test)';
-      return mine ? 'Kupno' : 'Sprzedaż';
-    };
-    const statusLabel = (o) => o.status === 'aukcja_testowe_oplacone'
-      ? (o.buyer_id === me.id ? 'wygrana aukcja (test)' : 'sprzedaż z aukcji (test)')
-      : o.status;
+    const statusLabel = (o) => ({
+      oplacone: '✅ opłacone',
+      oczekuje_platnosci: '⏳ oczekuje płatności' + (o.payment_due_at ? ' do ' + timePl(o.payment_due_at) : ''),
+      niezaplacone: '❌ niezapłacone (termin minął)',
+      oplacone_wymaga_zwrotu: '⚠ opłacone — wymaga zwrotu (rzecz sprzedana komu innemu)',
+      testowe_oplacone: 'zakup testowy',
+      aukcja_testowe_oplacone: o.buyer_id === me.id ? '🏆 wygrana aukcja (test)' : '🔨 sprzedaż z aukcji (test)',
+    }[o.status] || o.status);
     app.innerHTML = `<section class="hero"><h1>Moje zamówienia</h1>
-      <p>Zakupy, sprzedaże i wygrane aukcje testowe — prawdziwe płatności (Stripe) będą podpięte w kolejnym kroku.</p></section>` +
+      <p>${payCfg.enabled
+        ? 'Zakupy, sprzedaże i wygrane aukcje. Płatności obsługuje Stripe; wypłatę za sprzedaż otrzymasz od właściciela KOPciuszka.'
+        : 'Zakupy, sprzedaże i wygrane aukcje testowe — prawdziwe płatności (Stripe) będą podpięte w kolejnym kroku.'}</p></section>
+      <div id="ordersMsg"></div>` +
       (sorted.length ? `<div class="list">${sorted.map((o) => `
         <div class="rowitem"><div class="grow">
-          <strong>${orderLabel(o)} · ${gbp(o.price_pence)}</strong>
+          <strong>${o.buyer_id === me.id ? 'Kupno' : 'Sprzedaż'}${o.listingTitle ? ' · ' + esc(o.listingTitle) : ''} · ${gbp(o.price_pence)}</strong>
           <div class="sub">${timePl(o.created_at)} · status: ${esc(statusLabel(o))} · prowizja KOPciuszka ${gbp(o.commission_pence)}${o.seller_id === me.id ? ' · do wypłaty ' + gbp(o.price_pence - o.commission_pence) : ''}</div>
-        </div><a class="btn small ghost" href="#/ogloszenie/${o.listing_id}">Ogłoszenie</a></div>`).join('')}</div>`
+        </div>
+        ${o.buyer_id === me.id && o.status === 'oczekuje_platnosci' && payCfg.enabled
+          ? `<button class="btn small coral" data-pay="${o.id}">Zapłać kartą</button>` : ''}
+        <a class="btn small ghost" href="#/ogloszenie/${o.listing_id}">Ogłoszenie</a></div>`).join('')}</div>`
       : '<div class="panel center"><p class="muted">Brak zamówień.</p></div>');
+    app.querySelectorAll('[data-pay]').forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true; btn.textContent = 'Przekierowanie…';
+        try { await startCheckout(btn.dataset.pay, btn); }
+        catch (err) {
+          document.getElementById('ordersMsg').innerHTML = errBox(err.message);
+          btn.disabled = false; btn.textContent = 'Zapłać kartą';
+        }
+      };
+    });
   } catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}</div>`; }
+}
+
+/* ---------- Powrót ze Stripe ---------- */
+async function viewPaymentSuccess(params) {
+  loading();
+  const sessionId = params.get('session_id') || '';
+  if (!me) {
+    app.innerHTML = `<section class="panel center"><h1>💳 Płatność</h1>
+      <p>Zaloguj się, żeby potwierdzić płatność i zobaczyć zamówienie.</p>
+      <p><a class="btn" href="#/konto?next=${encodeURIComponent(location.hash)}">Zaloguj się</a></p></section>`;
+    return;
+  }
+  try {
+    const r = sessionId
+      ? await api('/api/checkout/verify', { method: 'POST', body: { sessionId } })
+      : null;
+    if (r && r.paid) {
+      app.innerHTML = `<section class="panel center"><h1>✅ Płatność przyjęta!</h1>
+        <p>Zamówienie ${r.order.listingTitle ? '„' + esc(r.order.listingTitle) + '” ' : ''}za <strong>${gbp(r.order.price_pence)}</strong> jest opłacone.</p>
+        <p class="muted">Ustal ze sprzedawcą wysyłkę albo odbiór na czacie.</p>
+        <p><a class="btn" href="#/zamowienia">Moje zamówienia</a> <a class="btn ghost" href="#/czat">Czat</a></p></section>`;
+    } else {
+      app.innerHTML = `<section class="panel center"><h1>⏳ Płatność w trakcie potwierdzania</h1>
+        <p>Stripe jeszcze potwierdza płatność. Odśwież tę stronę za chwilę albo sprawdź status w zamówieniach.</p>
+        <p><a class="btn" href="#/zamowienia">Moje zamówienia</a></p></section>`;
+    }
+  } catch (err) {
+    app.innerHTML = `<section class="panel center"><h1>💳 Płatność</h1>${errBox(err.message)}
+      <p><a class="btn" href="#/zamowienia">Moje zamówienia</a></p></section>`;
+  }
+}
+function viewPaymentCancelled(params) {
+  const listingId = params.get('listingId');
+  app.innerHTML = `<section class="panel center"><h1>Płatność anulowana</h1>
+    <p class="muted">Nie pobrano żadnych pieniędzy. Możesz spróbować ponownie, gdy będziesz gotowy/gotowa.</p>
+    <p>${listingId ? `<a class="btn" href="#/ogloszenie/${encodeURIComponent(listingId)}">Wróć do ogłoszenia</a> ` : ''}
+    <a class="btn ghost" href="#/zamowienia">Moje zamówienia</a></p></section>`;
 }
 
 /* ---------- Sprzedawca ---------- */
@@ -983,14 +1087,17 @@ async function viewAdmin() {
       api('/api/admin/overview'), api('/api/admin/users'), api('/api/listings?sort=newest'),
     ]);
     app.innerHTML = `
-    <section class="hero"><h1>Panel właściciela</h1><p>Witaj, ${esc(me.username)}. Tu widzisz wszystkich użytkowników i ogłoszenia.</p></section>
+    <section class="hero"><h1>Panel właściciela</h1><p>Witaj, ${esc(me.username)}. Tu widzisz wszystkich użytkowników i ogłoszenia. Płatności Stripe: ${ov.paymentsEnabled ? (ov.paymentsMode === 'live' ? 'LIVE (prawdziwe pieniądze)' : 'tryb testowy') : 'niepodpięte (zamówienia testowe)'}.</p></section>
     <div class="stats">
       <div class="stat"><b>${ov.users}</b>użytkowników</div>
       <div class="stat"><b>${ov.listingsActive}</b>aktywnych ogłoszeń</div>
       <div class="stat"><b>${ov.listingsDemo}</b>ogłoszeń przykładowych</div>
-      <div class="stat"><b>${ov.orders}</b>zamówień (testowych)</div>
-      <div class="stat"><b>${gbp(ov.turnoverPence)}</b>obrót</div>
+      <div class="stat"><b>${ov.orders}</b>zamówień</div>
+      <div class="stat"><b>${ov.ordersPaid || 0}</b>opłaconych</div>
+      <div class="stat"><b>${ov.ordersPending || 0}</b>oczekuje płatności</div>
+      <div class="stat"><b>${gbp(ov.turnoverPence)}</b>obrót (opłacone)</div>
       <div class="stat"><b>${gbp(ov.commissionPence)}</b>prowizja 10%</div>
+      <div class="stat"><b>${gbp(ov.payoutDuePence || 0)}</b>do wypłaty sprzedawcom (ręcznie)</div>
     </div>
     <div id="adminMsg"></div>
     ${ov.listingsDemo ? '<p><button class="btn ghost" id="removeDemo">Usuń ogłoszenia przykładowe</button></p>' : ''}
@@ -1033,6 +1140,8 @@ function route() {
   if (parts[0] === 'ulubione') return viewFavourites();
   if (parts[0] === 'moje') return viewMine();
   if (parts[0] === 'zamowienia') return viewOrders();
+  if (parts[0] === 'platnosc' && parts[1] === 'sukces') return viewPaymentSuccess(params);
+  if (parts[0] === 'platnosc' && parts[1] === 'anulowana') return viewPaymentCancelled(params);
   if (parts[0] === 'sprzedawca' && parts[1]) return viewSeller(decodeURIComponent(parts[1]));
   if (parts[0] === 'czat' && parts[1]) return viewThread(parts[1]);
   if (parts[0] === 'czat') return viewThreads();
