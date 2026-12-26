@@ -345,7 +345,9 @@ internetową i Androida do tego API i przetestuje przepływ ze znajomym.
 
 Ten sam serwer serwuje stronę z folderu `public/` — po wdrożeniu adres
 `https://kopciuszek-uk-server-production.up.railway.app/` pokazuje
-aplikację KOPciuszek UK (ciemny motyw, po polsku, responsywna na telefon),
+aplikację KOPciuszek UK (ciemny motyw, po polsku i angielsku — przełącznik
+PL/EN w nagłówku, polski domyślny, wybór w localStorage `kop_lang`,
+responsywna na telefon),
 a `/api/*` i `/health` działają bez zmian. Bez frameworków i zależności:
 `public/index.html`, `public/app.js`, `public/style.css`, `public/logo.webp`.
 
@@ -356,6 +358,9 @@ do max 1200 px JPEG przed wysyłką), ulubione, czat ze sprzedawcą,
 testowe „Kup teraz” (wyraźnie oznaczone, bez prawdziwych pieniędzy),
 moje konto/ogłoszenia/zamówienia, profil sprzedawcy, panel właściciela
 dla admina (statystyki, użytkownicy, usuwanie ogłoszeń i przykładów).
+Język angielski obejmuje cały interfejs, formaty dat/liczb, komunikaty
+serwera (nagłówek `x-kop-lang: en`, tłumaczenie w `src/i18n.js`) i asystenta
+paczek (`lang: "en"` w body); treści użytkowników zostają jak wpisane.
 
 Wdrożenie: wgraj na GitHub `public/` (4 pliki) i zmieniony `src/app.js`
 (serwowanie statycznych plików) — Railway przebuduje usługę z gałęzi main.
@@ -399,7 +404,8 @@ i wartość, prezent do €45 do UE / £39 do UK, możliwe cło/VAT odbiorcy,
 EORI dla firm) oraz przykładowe ceny InPost/DPD/DHL/Royal Mail zależne
 od wagi rozliczeniowej (większa z rzeczywistej i objętościowej
 L×W×H/5000) z tagami najtańsza/najszybsza/najbliższy punkt.
-`POST /api/parcel-assistant/ask` odpowiada regułowo po polsku na pytania
+`POST /api/parcel-assistant/ask` odpowiada regułowo po polsku albo angielsku
+(`lang: "en"` w body; tak samo `POST /api/parcel-assistant`) na pytania
 o baterie, żywność, leki, kosmetyki, alkohol, cło/VAT, pakowanie,
 czas wysyłki, śledzenie, etykietę, zakazane przedmioty, wymiary/wagę
 i zwroty; poza zakresem uczciwie mówi, że tego jeszcze nie wie.
