@@ -149,3 +149,22 @@ internetową i Androida do tego API i przetestuje przepływ ze znajomym.
 2. Stripe: konto sprzedawcy Dawida, prawdziwe płatności, wypłaty po prowizji 10%.
 3. Google Play: 12 testerów przez 14 dni; potem App Store dla iPhone'a.
 4. Paczki/kurier: umowa z pośrednikiem kurierskim, prawdziwe ceny i śledzenie.
+
+## Strona internetowa (frontend, dodana 26.12.2026)
+
+Ten sam serwer serwuje stronę z folderu `public/` — po wdrożeniu adres
+`https://kopciuszek-uk-server-production.up.railway.app/` pokazuje
+aplikację KOPciuszek UK (ciemny motyw, po polsku, responsywna na telefon),
+a `/api/*` i `/health` działają bez zmian. Bez frameworków i zależności:
+`public/index.html`, `public/app.js`, `public/style.css`, `public/logo.webp`.
+
+Funkcje: przeglądanie i filtry bez konta, galeria ogłoszenia, rejestracja
+i logowanie (JWT w localStorage), wystawianie/edycja/usuwanie ogłoszeń
+z do 5 zdjęciami (input `accept="image/*"`, zmniejszanie w przeglądarce
+do max 1200 px JPEG przed wysyłką), ulubione, czat ze sprzedawcą,
+testowe „Kup teraz” (wyraźnie oznaczone, bez prawdziwych pieniędzy),
+moje konto/ogłoszenia/zamówienia, profil sprzedawcy, panel właściciela
+dla admina (statystyki, użytkownicy, usuwanie ogłoszeń i przykładów).
+
+Wdrożenie: wgraj na GitHub `public/` (4 pliki) i zmieniony `src/app.js`
+(serwowanie statycznych plików) — Railway przebuduje usługę z gałęzi main.
