@@ -13,12 +13,44 @@ let token = localStorage.getItem('kop_token') || '';
 let me = null;
 try { me = JSON.parse(localStorage.getItem('kop_user') || 'null'); } catch { me = null; }
 let chatTimer = null;
+let auctionTimer = null;
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const gbp = (pence) => '£' + (Number(pence || 0) / 100).toFixed(2).replace('.', ',');
 const imgSrc = (im) => im ? `data:${im.mimeType};base64,${im.dataBase64}` : '';
 const datePl = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleDateString('pl-PL', { day: 'numeric', month: 'short', year: 'numeric' }); };
 const timePl = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleString('pl-PL', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }); };
+
+/* ---------- Aukcje: helpery ---------- */
+const isAuction = (l) => !!l && l.saleType === 'aukcja';
+const auctionEndedNow = (l) => isAuction(l) && (!!l.auctionEnded || l.status === 'zakonczone'
+  || (!!l.auctionEndsAt && Date.parse(l.auctionEndsAt) <= Date.now()));
+function bidsLabel(n) {
+  n = Number(n || 0);
+  if (n === 1) return '1 oferta';
+  const d = n % 10, h = n % 100;
+  return n + ((d >= 2 && d <= 4 && (h < 12 || h > 14)) ? ' oferty' : ' ofert');
+}
+function timeLeftText(iso) {
+  const ms = Date.parse(iso) - Date.now();
+  if (!iso || isNaN(ms) || ms <= 0) return 'zakończona';
+  const min = Math.ceil(ms / 60000);
+  if (min < 60) return 'za ' + min + ' min';
+  const hours = Math.floor(min / 60), mins = min % 60;
+  if (hours < 24) return 'za ' + hours + ' godz.' + (mins ? ' ' + mins + ' min' : '');
+  const days = Math.floor(hours / 24), restH = hours % 24;
+  return 'za ' + days + (days === 1 ? ' dzień' : ' dni') + (restH ? ' ' + restH + ' godz.' : '');
+}
+function countdownText(iso) {
+  const ms = Date.parse(iso) - Date.now();
+  if (!iso || isNaN(ms) || ms <= 0) return 'aukcja zakończona';
+  const sec = Math.floor(ms / 1000);
+  if (sec < 3600) {
+    const m = Math.floor(sec / 60), ss = sec % 60;
+    return 'kończy się za ' + m + ' min ' + String(ss).padStart(2, '0') + ' s';
+  }
+  return 'kończy się ' + timeLeftText(iso);
+}
 
 function toast(text) {
   const t = document.getElementById('toast');
@@ -61,6 +93,7 @@ function renderNav() {
   const on = (p) => (hash.startsWith(p) ? ' class="on"' : '');
   const top = [
     `<a href="#/"${on('#/')}>Ogłoszenia</a>`,
+    `<a href="#/paczka"${on('#/paczka')}>📦 Wyślij paczkę</a>`,
     `<a href="#/wystaw">＋ Wystaw</a>`,
   ];
   if (me) {
@@ -77,7 +110,7 @@ function renderNav() {
 
   document.getElementById('bottomnav').innerHTML = [
     `<a href="#/"${hash === '#/' || hash === '' ? ' class="on"' : ''}><span>⌂</span>Start</a>`,
-    `<a href="#/ulubione"${on('#/ulubione')}><span>♥</span>Ulubione</a>`,
+    `<a href="#/paczka"${on('#/paczka')}><span>📦</span>Paczka</a>`,
     `<a href="#/wystaw"${on('#/wystaw')}><span>＋</span>Wystaw</a>`,
     `<a href="#/czat"${on('#/czat')}><span>✉</span>Czat</a>`,
     `<a href="#/${me ? 'moje' : 'konto'}"${on(me ? '#/moje' : '#/konto')}><span>◉</span>${me ? esc(me.username) : 'Konto'}</a>`,
@@ -88,17 +121,29 @@ function renderNav() {
 function cardHtml(l) {
   const ph = l.images && l.images[0]
     ? `<img src="${imgSrc(l.images[0])}" alt="${esc(l.title)}" loading="lazy">` : '👕';
+  const auction = isAuction(l);
+  const ended = auctionEndedNow(l);
+  const priceHtml = auction
+    ? (l.currentBidPence != null ? gbp(l.currentBidPence) : 'od ' + gbp(l.pricePence))
+    : gbp(l.pricePence);
+  const auctionMeta = auction ? `<span class="meta auction-meta">🔨 ${bidsLabel(l.bidCount)} · ${
+    ended ? 'zakończona' + (l.winnerName ? ' · wygrał(a): ' + esc(l.winnerName) : '')
+      : 'kończy się ' + timeLeftText(l.auctionEndsAt)}</span>` : '';
   return `<article class="card">
     <div class="ph">${ph}
       <button class="favbtn ${l.favourite ? 'on' : ''}" data-fav="${l.id}" aria-label="Ulubione" title="Dodaj do ulubionych">${l.favourite ? '♥' : '♡'}</button>
     </div>
     <div class="body">
       <a class="title" href="#/ogloszenie/${l.id}">${esc(l.title)}</a>
-      <span class="price">${gbp(l.pricePence)}</span>
+      <span class="price">${priceHtml}</span>
+      ${auctionMeta}
       <span class="meta">${[l.brand, l.size ? 'rozmiar ' + l.size : '', l.city].filter(Boolean).map(esc).join(' · ')}</span>
       <span class="meta">${esc(CATEGORIES[l.category] || l.category)} · ${esc(CONDITIONS[l.condition] || '')}</span>
-      ${l.isDemo ? '<span><span class="badge">przykład</span></span>' : ''}
-      ${l.status === 'sprzedane' ? '<span><span class="badge sold">sprzedane</span></span>' : ''}
+      ${(auction || l.isDemo || l.status === 'sprzedane' || l.status === 'zakonczone') ? `<span>${
+        auction ? '<span class="badge auction">🔨 Aukcja</span> ' : ''}${
+        l.isDemo ? '<span class="badge">przykład</span> ' : ''}${
+        l.status === 'sprzedane' ? '<span class="badge sold">sprzedane</span>' : ''}${
+        ended ? '<span class="badge ended">zakończona</span>' : ''}</span>` : ''}
     </div></article>`;
 }
 function bindFavs(root) {
@@ -126,12 +171,12 @@ async function viewHome(params) {
   const f = {
     q: params.get('q') || '', category: params.get('category') || '', size: params.get('size') || '',
     city: params.get('city') || '', min: params.get('min') || '', max: params.get('max') || '',
-    sort: params.get('sort') || 'newest',
+    sort: params.get('sort') || 'newest', saleType: params.get('saleType') || '',
   };
   app.innerHTML = `
     <section class="hero">
       <h1>Polskie ciuchy w UK.<br><span class="accent">Znajdź swój ciuszek.</span></h1>
-      <p>Kupuj i sprzedawaj własne ubrania, buty i akcesoria — po polsku, bez prowizji na start dla kupujących.</p>
+      <p>Kupuj i sprzedawaj własne ubrania, buty i akcesoria — po polsku, bez prowizji na start dla kupujących. Możesz też licytować na aukcjach 🔨 albo zapytać asystenta AI o wysyłkę paczki UK ⇄ Polska 📦.</p>
     </section>
     <form class="filters" id="filters">
       <input class="search" name="q" placeholder="Szukaj: sukienka, Nike, bluza…" value="${esc(f.q)}">
@@ -143,6 +188,11 @@ async function viewHome(params) {
       <div class="row2">
         <input name="min" type="number" min="0" step="1" placeholder="Cena od (£)" value="${esc(f.min)}">
         <input name="max" type="number" min="0" step="1" placeholder="Cena do (£)" value="${esc(f.max)}">
+        <select name="saleType" aria-label="Typ sprzedaży">
+          <option value="" ${f.saleType === '' ? 'selected' : ''}>Wszystkie</option>
+          <option value="kup_teraz" ${f.saleType === 'kup_teraz' ? 'selected' : ''}>Kup teraz</option>
+          <option value="aukcja" ${f.saleType === 'aukcja' ? 'selected' : ''}>🔨 Aukcje</option>
+        </select>
         <select name="sort">
           <option value="newest" ${f.sort === 'newest' ? 'selected' : ''}>Najnowsze</option>
           <option value="priceAsc" ${f.sort === 'priceAsc' ? 'selected' : ''}>Cena: od najniższej</option>
@@ -166,6 +216,7 @@ async function viewHome(params) {
   if (f.city) qs.set('city', f.city);
   if (f.min) qs.set('minPricePence', Math.round(Number(f.min) * 100));
   if (f.max) qs.set('maxPricePence', Math.round(Number(f.max) * 100));
+  if (f.saleType) qs.set('saleType', f.saleType);
   qs.set('sort', f.sort);
   try {
     const data = await api('/api/listings?' + qs.toString());
@@ -185,26 +236,124 @@ async function viewHome(params) {
 
 /* ---------- Szczegóły ogłoszenia ---------- */
 async function viewListing(id) {
+  if (auctionTimer) { clearInterval(auctionTimer); auctionTimer = null; }
   loading();
   let l;
   try { l = (await api('/api/listings/' + encodeURIComponent(id))).listing; }
   catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}<p><a href="#/">← Wróć do ogłoszeń</a></p></div>`; return; }
   const mine = me && l.sellerId === me.id;
   const sold = l.status === 'sprzedane';
+  const auction = isAuction(l);
+  const ended = auctionEndedNow(l);
+  const images = l.images || [];
+  const bids = Array.isArray(l.bids) ? l.bids : [];
+  const hasBid = l.currentBidPence != null;
+  const priceHtml = auction
+    ? (hasBid ? gbp(l.currentBidPence) : 'od ' + gbp(l.pricePence))
+    : gbp(l.pricePence);
+  const priceSub = auction
+    ? (ended ? (hasBid ? 'końcowa oferta' : 'cena wywoławcza — brak ofert')
+      : (hasBid ? 'aktualna oferta' : 'cena wywoławcza — brak ofert, bądź pierwszą osobą!'))
+    : '';
+
+  /* Panel aukcji: licytacja / wynik / informacje */
+  let auctionPanel = '';
+  if (auction && ended) {
+    auctionPanel = `<div class="auction-panel ended">
+      <h2>🔨 Aukcja zakończona</h2>
+      ${l.winnerName && hasBid
+        ? `<p class="auction-result">🏆 Aukcję wygrał(a) <strong>${esc(l.winnerName)}</strong> za <strong>${gbp(l.currentBidPence)}</strong>.</p>`
+        : '<p class="auction-result">Aukcja zakończyła się bez ofert — nikt nie licytował.</p>'}
+      <p class="testnote">⚠ Płatność za wygraną aukcję jest na razie TESTOWA — nie pobieramy prawdziwych pieniędzy i nic nie jest wysyłane. Prawdziwe płatności (Stripe) wkrótce.</p>
+    </div>`;
+  } else if (auction && mine) {
+    auctionPanel = `<div class="auction-panel">
+      <h2>🔨 To Twoja aukcja</h2>
+      <p class="muted">Nie możesz licytować własnego ogłoszenia. ${hasBid
+        ? `Aktualnie prowadzi <strong>${esc(l.highestBidderName || '—')}</strong> z ofertą ${gbp(l.currentBidPence)}.`
+        : 'Na razie brak ofert — udostępnij ogłoszenie znajomym!'}</p>
+      <p class="testnote">⚠ Płatność po zakończeniu aukcji jest na razie testowa.</p>
+    </div>`;
+  } else if (auction && l.isDemo) {
+    auctionPanel = `<div class="auction-panel">
+      <h2>🔨 Aukcja przykładowa</h2>
+      <p class="muted">To ogłoszenie przykładowe — nie można na nie licytować. Wystaw własną aukcję, żeby zobaczyć, jak działa.</p>
+    </div>`;
+  } else if (auction && !me) {
+    auctionPanel = `<div class="auction-panel">
+      <h2>🔨 Chcesz licytować?</h2>
+      <p class="muted">Zaloguj się albo załóż konto, żeby złożyć ofertę. Aktualna oferta: <strong>${hasBid ? gbp(l.currentBidPence) : 'brak — cena wywoławcza ' + gbp(l.pricePence)}</strong>.</p>
+      <p><a class="btn coral" href="#/konto?next=${encodeURIComponent(location.hash)}">Zaloguj się i licytuj</a></p>
+      <p class="testnote">⚠ Licytacja i płatność są na razie testowe — bez prawdziwych pieniędzy.</p>
+    </div>`;
+  } else if (auction) {
+    const minNext = l.minNextBidPence != null ? l.minNextBidPence : l.pricePence;
+    auctionPanel = `<div class="auction-panel">
+      <h2>🔨 Licytuj</h2>
+      <p class="muted">${hasBid
+        ? `Prowadzi <strong>${esc(l.highestBidderName || '—')}</strong> z ofertą <strong>${gbp(l.currentBidPence)}</strong>.`
+        : `Brak ofert — cena wywoławcza to <strong>${gbp(l.pricePence)}</strong>.`}
+        Minimalna oferta: <strong>${gbp(minNext)}</strong>.</p>
+      <div id="bidMsg"></div>
+      <form class="bidform" id="bidForm">
+        <label>Twoja oferta (£)
+          <input name="amount" type="number" required min="${(minNext / 100).toFixed(2)}" step="0.01"
+            value="${(minNext / 100).toFixed(2)}" inputmode="decimal">
+        </label>
+        <button class="btn coral" type="submit" id="bidBtn">Licytuj 🔨</button>
+      </form>
+      <p class="testnote">⚠ Licytacja testowa — wygrywając, nie płacisz prawdziwych pieniędzy. Prawdziwe płatności (Stripe) wkrótce.</p>
+    </div>`;
+  }
+
+  const historyHtml = auction ? `
+  <section class="panel wide auction-history">
+    <h2>Historia ofert (${bids.length})</h2>
+    ${bids.length ? `<div class="bidlist">${bids.map((b, i) => `
+      <div class="bidrow${i === 0 ? ' leading' : ''}">
+        <span class="bidder">${i === 0 ? '🏆 ' : ''}${esc(b.bidderName)}</span>
+        <strong>${gbp(b.amountPence)}</strong>
+        <span class="meta">${timePl(b.createdAt)}</span>
+      </div>`).join('')}</div>`
+      : '<p class="muted">Brak ofert. Pierwsza oferta może być Twoja!</p>'}
+  </section>` : '';
+
+  const actionsHtml = mine
+    ? `<a class="btn" href="#/edytuj/${l.id}">Edytuj ogłoszenie</a>
+       <button class="btn danger" id="delBtn">Usuń</button>`
+    : auction
+      ? `<button class="btn ghost" id="chatBtn">Napisz do sprzedawcy</button>
+         <button class="btn ghost" id="favBtn">${l.favourite ? '♥ W ulubionych' : '♡ Do ulubionych'}</button>`
+      : sold ? '<button class="btn" disabled>Sprzedane</button>'
+      : l.isDemo ? '<button class="btn" disabled>Przykład — nie na sprzedaż</button>'
+      : `<button class="btn coral" id="buyBtn">Kup teraz (test)</button>
+         <button class="btn ghost" id="chatBtn">Napisz do sprzedawcy</button>
+         <button class="btn ghost" id="favBtn">${l.favourite ? '♥ W ulubionych' : '♡ Do ulubionych'}</button>`;
+
   app.innerHTML = `
   <p><a href="#/">← Wszystkie ogłoszenia</a></p>
   <section class="detail">
     <div class="gallery">
-      <div class="main" id="mainPh">${l.images[0] ? `<img src="${imgSrc(l.images[0])}" alt="${esc(l.title)}">` : '👕'}</div>
-      ${l.images.length > 1 ? `<div class="thumbs">${l.images.map((im, i) =>
+      <div class="main" id="mainPh">${images[0] ? `<img src="${imgSrc(images[0])}" alt="${esc(l.title)}">` : '👕'}</div>
+      ${images.length > 1 ? `<div class="thumbs">${images.map((im, i) =>
         `<button data-thumb="${i}" class="${i === 0 ? 'on' : ''}"><img src="${imgSrc(im)}" alt="Zdjęcie ${i + 1}"></button>`).join('')}</div>` : ''}
     </div>
     <div>
       <h1>${esc(l.title)}</h1>
-      ${l.isDemo ? '<span class="badge">ogłoszenie przykładowe</span>' : ''}
+      ${auction ? '<span class="badge auction">🔨 Aukcja</span> ' : ''}
+      ${l.isDemo ? '<span class="badge">ogłoszenie przykładowe</span> ' : ''}
       ${sold ? '<span class="badge sold">sprzedane</span>' : ''}
-      <p class="price">${gbp(l.pricePence)}</p>
+      ${ended ? '<span class="badge ended">zakończona</span>' : ''}
+      <p class="price">${priceHtml}</p>
+      ${priceSub ? `<p class="meta price-sub">${priceSub}</p>` : ''}
+      ${auction && !ended && l.auctionEndsAt
+        ? `<p class="countdown" id="auctionCountdown">⏳ ${countdownText(l.auctionEndsAt)}</p>` : ''}
       <dl class="kv">
+        ${auction ? `<dt>Cena wywoławcza</dt><dd>${gbp(l.pricePence)}</dd>
+        <dt>Aktualna oferta</dt><dd>${hasBid ? gbp(l.currentBidPence) : 'brak ofert'}</dd>
+        ${hasBid && l.highestBidderName ? `<dt>Prowadzi</dt><dd>${esc(l.highestBidderName)}</dd>` : ''}
+        <dt>Liczba ofert</dt><dd>${bidsLabel(l.bidCount != null ? l.bidCount : bids.length)}</dd>
+        ${l.auctionEndsAt ? `<dt>Koniec aukcji</dt><dd>${timePl(l.auctionEndsAt)}</dd>` : ''}` : ''}
         <dt>Kategoria</dt><dd>${esc(CATEGORIES[l.category] || l.category)}</dd>
         <dt>Stan</dt><dd>${esc(CONDITIONS[l.condition] || l.condition)}</dd>
         ${l.brand ? `<dt>Marka</dt><dd>${esc(l.brand)}</dd>` : ''}
@@ -215,28 +364,60 @@ async function viewListing(id) {
         <dt>Dodano</dt><dd>${datePl(l.createdAt)}</dd>
       </dl>
       ${l.description ? `<p>${esc(l.description).replace(/\n/g, '<br>')}</p>` : ''}
+      ${auctionPanel}
       <div class="actions">
-        ${mine ? `<a class="btn" href="#/edytuj/${l.id}">Edytuj ogłoszenie</a>
-                  <button class="btn danger" id="delBtn">Usuń</button>`
-        : sold ? '<button class="btn" disabled>Sprzedane</button>'
-        : l.isDemo ? '<button class="btn" disabled>Przykład — nie na sprzedaż</button>'
-        : `<button class="btn coral" id="buyBtn">Kup teraz (test)</button>
-           <button class="btn ghost" id="chatBtn">Napisz do sprzedawcy</button>
-           <button class="btn ghost" id="favBtn">${l.favourite ? '♥ W ulubionych' : '♡ Do ulubionych'}</button>`}
+        ${actionsHtml}
         ${me && me.role === 'admin' && !mine ? '<button class="btn danger" id="adminDelBtn">Usuń (admin)</button>' : ''}
       </div>
-      ${!mine && !sold && !l.isDemo ? '<p class="testnote">⚠ Zakup testowy — nie pobieramy prawdziwych pieniędzy i nic nie jest wysyłane. Prawdziwe płatności (Stripe) wkrótce.</p>' : ''}
+      ${!auction && !mine && !sold && !l.isDemo ? '<p class="testnote">⚠ Zakup testowy — nie pobieramy prawdziwych pieniędzy i nic nie jest wysyłane. Prawdziwe płatności (Stripe) wkrótce.</p>' : ''}
       <div id="detailMsg"></div>
     </div>
-  </section>`;
+  </section>
+  ${historyHtml}`;
   app.querySelectorAll('[data-thumb]').forEach((b) => {
     b.onclick = () => {
       app.querySelectorAll('[data-thumb]').forEach((x) => x.classList.remove('on'));
       b.classList.add('on');
-      document.getElementById('mainPh').innerHTML = `<img src="${imgSrc(l.images[Number(b.dataset.thumb)])}" alt="${esc(l.title)}">`;
+      document.getElementById('mainPh').innerHTML = `<img src="${imgSrc(images[Number(b.dataset.thumb)])}" alt="${esc(l.title)}">`;
     };
   });
   const msg = (html) => { document.getElementById('detailMsg').innerHTML = html; };
+
+  /* Odliczanie na żywo; po upływie czasu odśwież widok (wynik aukcji). */
+  if (auction && !ended && l.auctionEndsAt) {
+    const cd = document.getElementById('auctionCountdown');
+    if (cd) {
+      auctionTimer = setInterval(() => {
+        if (Date.parse(l.auctionEndsAt) <= Date.now()) {
+          clearInterval(auctionTimer); auctionTimer = null;
+          if (location.hash.startsWith('#/ogloszenie/')) viewListing(id);
+          return;
+        }
+        cd.textContent = '⏳ ' + countdownText(l.auctionEndsAt);
+      }, 1000);
+    }
+  }
+
+  const bidForm = document.getElementById('bidForm');
+  if (bidForm) bidForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const amount = Number(String(new FormData(e.target).get('amount')).replace(',', '.'));
+    const bidMsg = document.getElementById('bidMsg');
+    if (!amount || amount <= 0) { bidMsg.innerHTML = errBox('Podaj kwotę oferty w funtach.'); return; }
+    const btn = document.getElementById('bidBtn');
+    btn.disabled = true; btn.textContent = 'Składam ofertę…';
+    try {
+      const r = await api('/api/listings/' + encodeURIComponent(l.id) + '/bids',
+        { method: 'POST', body: { amountGbp: amount } });
+      const placed = r.bid && r.bid.amountPence != null ? gbp(r.bid.amountPence) : gbp(Math.round(amount * 100));
+      toast('🔨 Oferta ' + placed + ' przyjęta — prowadzisz w aukcji!');
+      await viewListing(id);
+    } catch (err) {
+      bidMsg.innerHTML = errBox(err.message);
+      btn.disabled = false; btn.textContent = 'Licytuj 🔨';
+    }
+  };
+
   const buy = document.getElementById('buyBtn');
   if (buy) buy.onclick = async () => {
     if (!requireLogin(location.hash)) return;
@@ -358,6 +539,11 @@ async function viewSell(editId) {
     }
   }
   const v = existing || {};
+  const initialSaleType = v.saleType === 'aukcja' ? 'aukcja' : 'kup_teraz';
+  const remainingDays = v.auctionEndsAt
+    ? Math.ceil((Date.parse(v.auctionEndsAt) - Date.now()) / 86400000) : null;
+  const initialDuration = remainingDays != null && remainingDays > 0
+    ? ([1, 3, 5, 7].find((d) => d >= remainingDays) || 7) : 3;
   let photos = (existing ? existing.images : []).map((im) => ({ mimeType: im.mimeType, dataBase64: im.dataBase64, preview: imgSrc(im) }));
   app.innerHTML = `
   <section class="panel wide">
@@ -372,7 +558,20 @@ async function viewSell(editId) {
       <label>Marka<input name="brand" maxlength="40" value="${esc(v.brand || '')}" placeholder="np. Diesel"></label>
       <label>Rozmiar<input name="size" maxlength="20" value="${esc(v.size || '')}" placeholder="np. L albo 42" list="sizes">
         <datalist id="sizes">${SIZES.filter(Boolean).map((s) => `<option value="${s}">`).join('')}</datalist></label>
-      <label>Cena (£) *<input name="price" type="number" required min="0.5" max="1000" step="0.01"
+      <span class="fieldlabel">Typ sprzedaży *</span>
+      <div class="saletype">
+        <label class="radio-card"><input type="radio" name="saleType" value="kup_teraz" ${initialSaleType === 'kup_teraz' ? 'checked' : ''}>
+          <span><strong>Kup teraz</strong><small>stała cena</small></span></label>
+        <label class="radio-card"><input type="radio" name="saleType" value="aukcja" ${initialSaleType === 'aukcja' ? 'checked' : ''}>
+          <span><strong>🔨 Aukcja</strong><small>licytacja</small></span></label>
+      </div>
+      <div id="auctionFields" ${initialSaleType === 'aukcja' ? '' : 'hidden'}>
+        <label>Czas trwania aukcji<select name="auctionDurationDays" id="durationSelect">
+          ${[1, 3, 5, 7].map((d) => `<option value="${d}" ${initialDuration === d ? 'selected' : ''}>${d} ${d === 1 ? 'dzień' : 'dni'}</option>`).join('')}
+        </select></label>
+        <p class="muted auction-note">Wygrywa najwyższa oferta złożona przed końcem aukcji. Płatność za wygraną aukcję jest na razie testowa (bez prawdziwych pieniędzy).${editId && initialSaleType === 'aukcja' ? ' Zmiana czasu trwania ustawi koniec aukcji od nowa — przy złożonych ofertach serwer odrzuci zmianę ceny, typu i czasu.' : ''}</p>
+      </div>
+      <label><span id="priceLabel">${initialSaleType === 'aukcja' ? 'Cena wywoławcza (£) *' : 'Cena (£) *'}</span><input name="price" type="number" required min="0.5" max="1000" step="0.01"
         value="${v.pricePence ? (v.pricePence / 100).toFixed(2) : ''}" placeholder="np. 28"></label>
       <label>Miasto<input name="city" maxlength="40" value="${esc(v.city || me.city || '')}"></label>
       <label>Dostawa<select name="delivery">
@@ -380,7 +579,8 @@ async function viewSell(editId) {
       <label>Opis<textarea name="description" rows="4" maxlength="1000" placeholder="Stan, wymiary, powód sprzedaży…">${esc(v.description || '')}</textarea></label>
       ${editId ? `<label>Status<select name="status">
         <option value="aktywne" ${v.status === 'aktywne' ? 'selected' : ''}>Aktywne</option>
-        <option value="sprzedane" ${v.status === 'sprzedane' ? 'selected' : ''}>Sprzedane</option></select></label>` : ''}
+        <option value="sprzedane" ${v.status === 'sprzedane' ? 'selected' : ''}>Sprzedane</option>
+        ${v.status === 'zakonczone' ? '<option value="zakonczone" selected>Zakończone (aukcja)</option>' : ''}</select></label>` : ''}
       <label>Zdjęcia (maks. 5)</label>
       <div class="filebox">
         Dodaj zdjęcia z telefonu lub komputera — zmniejszymy je automatycznie przed wysyłką.
@@ -399,6 +599,17 @@ async function viewSell(editId) {
     document.querySelectorAll('[data-rm]').forEach((b) => { b.onclick = () => { photos.splice(Number(b.dataset.rm), 1); renderPhotos(); }; });
   };
   renderPhotos();
+  let durationChanged = false;
+  const durationSelect = document.getElementById('durationSelect');
+  if (durationSelect) durationSelect.onchange = () => { durationChanged = true; };
+  const updateSaleTypeUi = () => {
+    const chosen = document.querySelector('input[name="saleType"]:checked');
+    const isAuc = chosen && chosen.value === 'aukcja';
+    document.getElementById('auctionFields').hidden = !isAuc;
+    document.getElementById('priceLabel').textContent = isAuc ? 'Cena wywoławcza (£) *' : 'Cena (£) *';
+  };
+  document.querySelectorAll('input[name="saleType"]').forEach((r) => { r.onchange = updateSaleTypeUi; });
+  updateSaleTypeUi();
   document.getElementById('photoInput').onchange = async (e) => {
     const files = [...e.target.files];
     e.target.value = '';
@@ -425,6 +636,11 @@ async function viewSell(editId) {
       priceGbp: Number(String(fd.get('price')).replace(',', '.')),
       images: photos.map((p) => ({ mimeType: p.mimeType, dataBase64: p.dataBase64 })),
     };
+    body.saleType = fd.get('saleType') || 'kup_teraz';
+    if (body.saleType === 'aukcja'
+      && (!editId || initialSaleType !== 'aukcja' || durationChanged)) {
+      body.auctionDurationDays = Number(fd.get('auctionDurationDays'));
+    }
     if (editId) body.status = fd.get('status');
     try {
       const r = editId
@@ -471,6 +687,7 @@ async function viewMine() {
     <p>${esc(me.city || '')}${me.role === 'admin' ? ' · konto właściciela' : ''} · na KOPciuszku od ${datePl(me.memberSince)}</p></section>
   <div class="actions">
     <a class="btn coral" href="#/wystaw">＋ Wystaw ogłoszenie</a>
+    <a class="btn ghost" href="#/ulubione">♥ Ulubione</a>
     <a class="btn ghost" href="#/czat">Czat</a>
     <a class="btn ghost" href="#/zamowienia">Zamówienia (${orders.length})</a>
     ${me.role === 'admin' ? '<a class="btn ghost" href="#/panel">Panel właściciela</a>' : ''}
@@ -506,12 +723,20 @@ async function viewOrders() {
   try {
     const { orders } = await api('/api/orders');
     const sorted = [...orders].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+    const orderLabel = (o) => {
+      const mine = o.buyer_id === me.id;
+      if (o.status === 'aukcja_testowe_oplacone') return mine ? '🏆 wygrana aukcja (test)' : '🔨 sprzedaż z aukcji (test)';
+      return mine ? 'Kupno' : 'Sprzedaż';
+    };
+    const statusLabel = (o) => o.status === 'aukcja_testowe_oplacone'
+      ? (o.buyer_id === me.id ? 'wygrana aukcja (test)' : 'sprzedaż z aukcji (test)')
+      : o.status;
     app.innerHTML = `<section class="hero"><h1>Moje zamówienia</h1>
-      <p>Zakupy i sprzedaże testowe — prawdziwe płatności (Stripe) będą podpięte w kolejnym kroku.</p></section>` +
+      <p>Zakupy, sprzedaże i wygrane aukcje testowe — prawdziwe płatności (Stripe) będą podpięte w kolejnym kroku.</p></section>` +
       (sorted.length ? `<div class="list">${sorted.map((o) => `
         <div class="rowitem"><div class="grow">
-          <strong>${o.buyer_id === me.id ? 'Kupno' : 'Sprzedaż'} · ${gbp(o.price_pence)}</strong>
-          <div class="sub">${timePl(o.created_at)} · status: ${esc(o.status)} · prowizja KOPciuszka ${gbp(o.commission_pence)}${o.seller_id === me.id ? ' · do wypłaty ' + gbp(o.price_pence - o.commission_pence) : ''}</div>
+          <strong>${orderLabel(o)} · ${gbp(o.price_pence)}</strong>
+          <div class="sub">${timePl(o.created_at)} · status: ${esc(statusLabel(o))} · prowizja KOPciuszka ${gbp(o.commission_pence)}${o.seller_id === me.id ? ' · do wypłaty ' + gbp(o.price_pence - o.commission_pence) : ''}</div>
         </div><a class="btn small ghost" href="#/ogloszenie/${o.listing_id}">Ogłoszenie</a></div>`).join('')}</div>`
       : '<div class="panel center"><p class="muted">Brak zamówień.</p></div>');
   } catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}</div>`; }
@@ -596,6 +821,158 @@ async function viewThread(id) {
   };
 }
 
+/* ---------- Wyślij paczkę: asystent AI ---------- */
+function viewParcel() {
+  app.innerHTML = `
+  <section class="hero">
+    <h1>📦 Wyślij paczkę — asystent AI</h1>
+    <p>Opisz, co wysyłasz między UK a Polską, a asystent podpowie, jak zapakować, na co uważać przy odprawie celnej i ile mniej więcej kosztuje wysyłka.</p>
+  </section>
+  <div class="warnbox">ℹ Asystent tylko doradza. Ceny przewoźników są <strong>przykładowe</strong> — prawdziwe ceny i etykiety pojawią się po podpisaniu umowy z przewoźnikiem. Nic tu nie zamawiasz i za nic nie płacisz.</div>
+  <section class="panel wide" style="margin-left:0">
+    <div id="parcelMsg"></div>
+    <form id="parcelForm">
+      <label>Co jest w paczce? *
+        <textarea name="description" rows="3" required maxlength="500"
+          placeholder="np. 2 bluzy, buty sportowe i książka dla mamy"></textarea></label>
+      <label>Kierunek *
+        <select name="direction">
+          <option value="uk_pl">🇬🇧 UK → 🇵🇱 Polska</option>
+          <option value="pl_uk">🇵🇱 Polska → 🇬🇧 UK</option>
+        </select></label>
+      <div class="row3">
+        <label>Waga (kg) *<input name="weightKg" type="number" required min="0.1" max="100" step="0.1" placeholder="np. 3"></label>
+        <label>Wartość zawartości (£)<input name="valueGbp" type="number" min="0" step="0.01" placeholder="opcjonalnie"></label>
+      </div>
+      <div class="row3">
+        <label>Długość (cm) *<input name="lengthCm" type="number" required min="1" max="300" step="1" placeholder="np. 40"></label>
+        <label>Szerokość (cm) *<input name="widthCm" type="number" required min="1" max="300" step="1" placeholder="np. 30"></label>
+        <label>Wysokość (cm) *<input name="heightCm" type="number" required min="1" max="300" step="1" placeholder="np. 20"></label>
+      </div>
+      <p><button class="btn coral" type="submit" id="parcelBtn" style="width:100%">Zapytaj asystenta 🤖</button></p>
+    </form>
+    <div id="parcelResult"></div>
+  </section>
+  <section class="panel wide" style="margin-left:0">
+    <h2>💬 Zapytaj asystenta o wysyłkę</h2>
+    <div class="chips">
+      <button type="button" class="chip" data-q="Czy mogę wysłać powerbank?">Czy mogę wysłać powerbank?</button>
+      <button type="button" class="chip" data-q="Czy odbiorca zapłaci cło?">Czy odbiorca zapłaci cło?</button>
+      <button type="button" class="chip" data-q="Jak zapakować szkło?">Jak zapakować szkło?</button>
+    </div>
+    <div class="chatbox assistant-chat" id="assistantChat">
+      <div class="msg">Cześć! 👋 Zapytaj mnie o wysyłkę paczki między UK a Polską — np. co wolno wysłać, jak zapakować albo jak działa odprawa celna.</div>
+    </div>
+    <div id="assistantMsg"></div>
+    <form class="chatform" id="assistantForm">
+      <input name="question" placeholder="Twoje pytanie…" maxlength="500" autocomplete="off" required>
+      <button class="btn" type="submit" id="assistantBtn">Wyślij</button>
+    </form>
+  </section>`;
+
+  const kg = (v) => v == null || isNaN(Number(v)) ? '—'
+    : String(Math.round(Number(v) * 100) / 100).replace('.', ',') + ' kg';
+  const listHtml = (items) => Array.isArray(items) && items.length
+    ? `<ul class="plainlist">${items.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
+  const daysText = (d) => d == null || d === '' ? ''
+    : (typeof d === 'number' ? d + (d === 1 ? ' dzień' : ' dni') : String(d));
+
+  document.getElementById('parcelForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const num = (k) => Number(String(fd.get(k) || '').replace(',', '.'));
+    const body = {
+      description: String(fd.get('description') || '').trim(),
+      direction: fd.get('direction'),
+      weightKg: num('weightKg'),
+      lengthCm: num('lengthCm'), widthCm: num('widthCm'), heightCm: num('heightCm'),
+    };
+    if (String(fd.get('valueGbp') || '').trim()) body.valueGbp = num('valueGbp');
+    const btn = document.getElementById('parcelBtn');
+    const result = document.getElementById('parcelResult');
+    document.getElementById('parcelMsg').innerHTML = '';
+    btn.disabled = true; btn.textContent = 'Asystent analizuje paczkę… 🤖';
+    result.innerHTML = '<p class="muted center pad">Chwila — sprawdzam zawartość, wagę i przewoźników…</p>';
+    try {
+      const r = await api('/api/parcel-assistant', { method: 'POST', body });
+      const carriers = Array.isArray(r.carriers) ? r.carriers : [];
+      result.innerHTML = `
+      <hr class="sep">
+      <h2>🤖 Rada asystenta</h2>
+      ${r.summary ? `<div class="okbox">${esc(r.summary)}</div>` : ''}
+      ${Array.isArray(r.detected) && r.detected.length
+        ? `<p>${r.detected.map((d) => `<span class="badge detected">${esc(d)}</span>`).join(' ')}</p>` : ''}
+      ${Array.isArray(r.warnings) && r.warnings.length
+        ? `<div class="warnbox"><strong>⚠ Uwaga:</strong>${listHtml(r.warnings)}</div>` : ''}
+      <div class="stats">
+        <div class="stat"><b>${kg(r.volumetricWeightKg)}</b>waga objętościowa</div>
+        <div class="stat"><b>${kg(r.chargeableWeightKg)}</b>waga rozliczeniowa</div>
+      </div>
+      <div class="parcel-cols">
+        ${Array.isArray(r.packing) && r.packing.length
+          ? `<div><h3>📦 Jak zapakować</h3>${listHtml(r.packing)}</div>` : ''}
+        ${Array.isArray(r.customs) && r.customs.length
+          ? `<div><h3>🛃 Odprawa celna</h3>${listHtml(r.customs)}</div>` : ''}
+      </div>
+      ${carriers.length ? `<h3>🚚 Przewoźnicy (ceny przykładowe)</h3>
+      <div class="carriers">${carriers.map((c) => `
+        <article class="carrier">
+          <div class="carrier-head"><strong>${esc(c.name)}</strong>
+            <span class="price">${c.examplePriceGbp != null ? '£' + Number(c.examplePriceGbp).toFixed(2).replace('.', ',') : '—'}</span></div>
+          <div class="meta">cena przykładowa${daysText(c.days) ? ' · czas dostawy: ' + esc(daysText(c.days)) : ''}</div>
+          ${c.note ? `<p class="carrier-note">${esc(c.note)}</p>` : ''}
+          ${Array.isArray(c.tags) && c.tags.length
+            ? `<p>${c.tags.map((t) => `<span class="badge tag">${esc(t)}</span>`).join(' ')}</p>` : ''}
+        </article>`).join('')}</div>` : ''}
+      ${r.disclaimer ? `<div class="warnbox">ℹ ${esc(r.disclaimer)}</div>` : ''}`;
+      result.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (err) {
+      result.innerHTML = '';
+      document.getElementById('parcelMsg').innerHTML = errBox(err.message);
+      window.scrollTo(0, 0);
+    } finally {
+      btn.disabled = false; btn.textContent = 'Zapytaj asystenta 🤖';
+    }
+  };
+
+  /* Czat z asystentem (historia tylko w tym widoku) */
+  const chatBox = document.getElementById('assistantChat');
+  const history = [];
+  let asking = false;
+  const renderChat = () => {
+    chatBox.innerHTML = history.map((m) =>
+      `<div class="msg ${m.role === 'user' ? 'mine' : ''}">${esc(m.text).replace(/\n/g, '<br>')}</div>`).join('');
+    chatBox.scrollTop = chatBox.scrollHeight;
+  };
+  const ask = async (question) => {
+    const q = String(question || '').trim();
+    if (!q || asking) return;
+    asking = true;
+    document.getElementById('assistantBtn').disabled = true;
+    history.push({ role: 'user', text: q }, { role: 'assistant', text: 'Myślę… 🤖' });
+    renderChat();
+    try {
+      const r = await api('/api/parcel-assistant/ask', { method: 'POST', body: { question: q } });
+      history[history.length - 1].text = r.answer || 'Przepraszam, nie mam odpowiedzi na to pytanie.';
+    } catch (err) {
+      history[history.length - 1].text = '⚠ ' + err.message;
+    } finally {
+      asking = false;
+      const b = document.getElementById('assistantBtn');
+      if (b) b.disabled = false;
+      renderChat();
+    }
+  };
+  document.getElementById('assistantForm').onsubmit = (e) => {
+    e.preventDefault();
+    const input = e.target.question;
+    const q = input.value;
+    input.value = '';
+    ask(q);
+  };
+  app.querySelectorAll('[data-q]').forEach((b) => { b.onclick = () => ask(b.dataset.q); });
+}
+
 /* ---------- Panel właściciela ---------- */
 async function viewAdmin() {
   if (!requireLogin(location.hash)) return;
@@ -641,6 +1018,7 @@ async function viewAdmin() {
 /* ---------- Router ---------- */
 function route() {
   if (chatTimer) { clearInterval(chatTimer); chatTimer = null; }
+  if (auctionTimer) { clearInterval(auctionTimer); auctionTimer = null; }
   renderNav();
   const hash = location.hash || '#/';
   const [path, query] = hash.slice(1).split('?');
@@ -658,6 +1036,7 @@ function route() {
   if (parts[0] === 'sprzedawca' && parts[1]) return viewSeller(decodeURIComponent(parts[1]));
   if (parts[0] === 'czat' && parts[1]) return viewThread(parts[1]);
   if (parts[0] === 'czat') return viewThreads();
+  if (parts[0] === 'paczka') return viewParcel();
   if (parts[0] === 'panel') return viewAdmin();
   app.innerHTML = '<div class="panel center"><h1>Nie ma takiej strony</h1><p><a class="btn" href="#/">Wróć do ogłoszeń</a></p></div>';
 }
