@@ -15,7 +15,7 @@ const TABLES = {
   favourites: ['id','user_id','listing_id','created_at'],
   threads: ['id','listing_id','buyer_id','seller_id','created_at'],
   messages: ['id','thread_id','sender_id','body','created_at'],
-  orders: ['id','listing_id','buyer_id','seller_id','price_pence','commission_pence','status','created_at'],
+  orders: ['id','listing_id','buyer_id','seller_id','price_pence','commission_pence','status','created_at','stripe_session_id','paid_at','payment_due_at'],
 };
 
 function boolToInt(v) { return typeof v === 'boolean' ? (v ? 1 : 0) : v; }

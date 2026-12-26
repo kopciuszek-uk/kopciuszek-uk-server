@@ -1,0 +1,143 @@
+'use strict';
+/**
+ * Stripe bez SDK (zero zależności): REST API przez fetch + weryfikacja
+ * podpisu webhooków HMAC-SHA256.
+ *
+ * Konfiguracja wyłącznie ze zmiennych środowiskowych:
+ *   STRIPE_SECRET_KEY      sk_test_... (test) albo sk_live_... (prawdziwe pieniądze)
+ *   STRIPE_PUBLISHABLE_KEY pk_test_... / pk_live_... (opcjonalny, do frontendu)
+ *   STRIPE_WEBHOOK_SECRET  whsec_... (podpis webhooków; zalecany)
+ * Bez STRIPE_SECRET_KEY płatności Stripe są wyłączone i strona działa
+ * jak dotąd (zamówienia testowe).
+ */
+const crypto = require('node:crypto');
+
+const STRIPE_API_BASE = 'https://api.stripe.com/v1';
+const WEBHOOK_TOLERANCE_SEC = 300; // 5 minut, jak zaleca Stripe
+
+function stripeMode(secretKey) {
+  if (!secretKey) return null;
+  if (secretKey.startsWith('sk_live_') || secretKey.startsWith('rk_live_')) return 'live';
+  if (secretKey.startsWith('sk_test_') || secretKey.startsWith('rk_test_')) return 'test';
+  return 'test'; // nieznany prefiks traktuj ostrożnie jak test
+}
+
+// Stripe API przyjmuje application/x-www-form-urlencoded z zagnieżdżonymi
+// kluczami w nawiasach, np. line_items[0][price_data][unit_amount]=2300.
+function formEncode(obj, prefix = '', out = []) {
+  for (const [key, value] of Object.entries(obj)) {
+    if (value === undefined || value === null) continue;
+    const name = prefix ? `${prefix}[${key}]` : key;
+    if (Array.isArray(value)) {
+      value.forEach((item, i) => {
+        if (item && typeof item === 'object') formEncode(item, `${name}[${i}]`, out);
+        else out.push(`${encodeURIComponent(`${name}[${i}]`)}=${encodeURIComponent(item)}`);
+      });
+    } else if (typeof value === 'object') {
+      formEncode(value, name, out);
+    } else {
+      out.push(`${encodeURIComponent(name)}=${encodeURIComponent(value)}`);
+    }
+  }
+  return out;
+}
+
+class StripeError extends Error {
+  constructor(message, status) { super(message); this.status = status; }
+}
+
+function createStripeClient(env = process.env, fetchImpl = globalThis.fetch) {
+  const secretKey = (env.STRIPE_SECRET_KEY || '').trim();
+  const publishableKey = (env.STRIPE_PUBLISHABLE_KEY || '').trim();
+  const webhookSecret = (env.STRIPE_WEBHOOK_SECRET || '').trim();
+  const mode = stripeMode(secretKey);
+  const enabled = !!secretKey;
+
+  async function apiRequest(method, path, params) {
+    if (!enabled) throw new StripeError('Płatności Stripe nie są skonfigurowane.', 503);
+    let res;
+    try {
+      res = await fetchImpl(STRIPE_API_BASE + path, {
+        method,
+        headers: {
+          Authorization: `Bearer ${secretKey}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: params ? formEncode(params).join('&') : undefined,
+      });
+    } catch {
+      throw new StripeError('Nie udało się połączyć ze Stripe. Spróbuj ponownie.', 502);
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = data && data.error && data.error.message
+        ? `Stripe: ${data.error.message}` : 'Stripe odrzucił zapytanie.';
+      throw new StripeError(msg, res.status >= 500 ? 502 : 400);
+    }
+    return data;
+  }
+
+  return {
+    enabled,
+    mode,
+    publishableKey: publishableKey || null,
+    webhookConfigured: !!webhookSecret,
+
+    /** Hostowana strona płatności Stripe (karta, Apple Pay, Google Pay). */
+    createCheckoutSession({ orderId, listingId, buyerId, sellerId, title, amountPence, successUrl, cancelUrl, customerEmail, expiresAtSec }) {
+      return apiRequest('POST', '/checkout/sessions', {
+        mode: 'payment',
+        success_url: successUrl,
+        cancel_url: cancelUrl,
+        customer_email: customerEmail || undefined,
+        expires_at: expiresAtSec || undefined,
+        // Bez payment_method_types Stripe pokazuje metody włączone w panelu
+        // (karta, a na zgodnych urządzeniach Apple Pay / Google Pay).
+        line_items: [{
+          quantity: 1,
+          price_data: {
+            currency: 'gbp',
+            unit_amount: amountPence,
+            product_data: { name: title.slice(0, 120), description: 'KOPciuszek UK' },
+          },
+        }],
+        metadata: { orderId, listingId, buyerId, sellerId },
+        payment_intent_data: { metadata: { orderId, listingId, buyerId, sellerId } },
+      });
+    },
+
+    retrieveCheckoutSession(sessionId) {
+      return apiRequest('GET', `/checkout/sessions/${encodeURIComponent(sessionId)}`);
+    },
+
+    /**
+     * Weryfikacja podpisu webhooka: nagłówek Stripe-Signature
+     * "t=<unix>,v1=<hmac hex>[,v1=...]"; podpis liczony z "<t>.<rawBody>".
+     * Zwraca true/false; porównanie w stałym czasie, tolerancja czasu.
+     */
+    verifyWebhookSignature(rawBody, signatureHeader, toleranceSec = WEBHOOK_TOLERANCE_SEC, nowSec = Math.floor(Date.now() / 1000)) {
+      if (!webhookSecret || !signatureHeader || typeof rawBody !== 'string') return false;
+      let timestamp = null;
+      const signatures = [];
+      for (const part of String(signatureHeader).split(',')) {
+        const eq = part.indexOf('=');
+        if (eq === -1) continue;
+        const k = part.slice(0, eq).trim();
+        const v = part.slice(eq + 1).trim();
+        if (k === 't') timestamp = Number(v);
+        else if (k === 'v1') signatures.push(v);
+      }
+      if (!Number.isFinite(timestamp) || !signatures.length) return false;
+      if (Math.abs(nowSec - timestamp) > toleranceSec) return false;
+      const expected = crypto.createHmac('sha256', webhookSecret)
+        .update(`${timestamp}.${rawBody}`, 'utf8').digest();
+      return signatures.some((sig) => {
+        let given;
+        try { given = Buffer.from(sig, 'hex'); } catch { return false; }
+        return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+      });
+    },
+  };
+}
+
+module.exports = { createStripeClient, stripeMode, formEncode, StripeError };

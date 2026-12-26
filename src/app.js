@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { hashPassword, verifyPassword, signToken, verifyToken } = require('./auth');
 const { analyzeParcel, answerQuestion } = require('./parcel');
+const { createStripeClient } = require('./stripe');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const STATIC_TYPES = {
@@ -26,6 +27,9 @@ const SALE_TYPES = ['kup_teraz', 'aukcja'];
 const AUCTION_DURATIONS_DAYS = [1, 3, 5, 7];
 const MAX_BID_PENCE = 100000; // £1000
 const ANTI_SNIPING_MS = 2 * 60 * 1000;
+const AUCTION_PAYMENT_DUE_MS = 48 * 60 * 60 * 1000; // zwycięzca aukcji płaci w 48 h
+const CHECKOUT_SESSION_MS = 30 * 60 * 1000; // sesja Stripe Checkout ważna 30 min
+const PAID_ORDER_STATUSES = ['oplacone', 'testowe_oplacone', 'aukcja_testowe_oplacone'];
 
 const id = () => crypto.randomUUID();
 const now = () => new Date().toISOString();
@@ -45,8 +49,18 @@ const notFound = (m = 'Nie znaleziono.') => new HttpError(404, m);
 // albo licytacji przed migracją zwraca czytelny błąd 503 zamiast 500.
 function isSchemaMissingError(err) {
   const msg = String((err && err.message) || err || '');
-  return /sale_type|auction_ends_at|\bbids\b|PGRST204|PGRST205|42703|42P01|schema cache|listings_status_check|listings_sale_type_check/i.test(msg)
+  return /sale_type|auction_ends_at|stripe_session_id|paid_at|payment_due_at|\bbids\b|PGRST204|PGRST205|42703|42P01|schema cache|listings_status_check|listings_sale_type_check/i.test(msg)
     && /column|relation|table|schema|constraint|does not exist|not find|check/i.test(msg);
+}
+const paymentsSchemaUnavailable = () => new HttpError(503,
+  'Płatności Stripe wymagają aktualizacji bazy danych. Administrator musi uruchomić migrację SQL w Supabase '
+  + '(sekcja „MIGRACJA: płatności Stripe” w pliku db/schema.sql), a potem spróbować ponownie. '
+  + 'Ogłoszenia, czat i licytacje działają bez zmian.');
+async function withPaymentsSchemaGuard(fn) {
+  try { return await fn(); } catch (err) {
+    if (isSchemaMissingError(err)) throw paymentsSchemaUnavailable();
+    throw err;
+  }
 }
 const schemaUnavailable = () => new HttpError(503,
   'Aukcje wymagają aktualizacji bazy danych. Administrator musi uruchomić migrację SQL w Supabase '
@@ -107,7 +121,7 @@ function publicListing(l, images = [], favourite = false, bids = []) {
     highestBidderName: top ? (top.bidder_name || null) : null,
     minNextBidPence: minNextBidPence(l, sorted),
     auctionEnded: ended,
-    winnerName: saleType === 'aukcja' && l.status === 'sprzedane' && top ? (top.bidder_name || null) : null,
+    winnerName: saleType === 'aukcja' && (l.status === 'sprzedane' || l.status === 'zakonczone') && top ? (top.bidder_name || null) : null,
     images: images.sort((a, b) => a.position - b.position)
       .map((im) => ({ id: im.id, mimeType: im.mime_type, dataBase64: im.data_base64 })),
   };
@@ -197,7 +211,8 @@ async function bootstrapAdmin(store, env) {
   return admin;
 }
 
-function createApp({ store, env = process.env }) {
+function createApp({ store, env = process.env, stripe = null }) {
+  const stripeClient = stripe || createStripeClient(env);
   const jwtSecret = env.JWT_SECRET;
   if (!jwtSecret || jwtSecret.length < 16) {
     throw new Error('Ustaw JWT_SECRET (min. 16 znaków) w zmiennych środowiskowych.');
@@ -285,6 +300,21 @@ function createApp({ store, env = process.env }) {
       const winner = sorted[0];
       const existing = await store.find('orders', { listing_id: listing.id });
       if (!existing.length) {
+        if (stripeClient.enabled) {
+          // Zwycięzca płaci przez Stripe w 48 h; do zapłaty ogłoszenie ma
+          // status 'zakonczone' (nie sprzedane), zamówienie oczekuje płatności.
+          await withPaymentsSchemaGuard(() => store.insert('orders', {
+            id: id(), listing_id: listing.id, buyer_id: winner.bidder_id, seller_id: listing.seller_id,
+            price_pence: winner.amount_pence,
+            commission_pence: Math.round(winner.amount_pence * COMMISSION_RATE),
+            status: 'oczekuje_platnosci',
+            stripe_session_id: null, paid_at: null,
+            payment_due_at: new Date(Date.now() + AUCTION_PAYMENT_DUE_MS).toISOString(),
+            created_at: now(),
+          }));
+          const updated = await store.update('listings', listing.id, { status: 'zakonczone' });
+          return updated || { ...listing, status: 'zakonczone' };
+        }
         await store.insert('orders', {
           id: id(), listing_id: listing.id, buyer_id: winner.bidder_id, seller_id: listing.seller_id,
           price_pence: winner.amount_pence,
@@ -293,8 +323,10 @@ function createApp({ store, env = process.env }) {
           created_at: now(),
         });
       }
-      const updated = await store.update('listings', listing.id, { status: 'sprzedane' });
-      return updated || { ...listing, status: 'sprzedane' };
+      const alreadyPaid = existing.some((o) => PAID_ORDER_STATUSES.includes(o.status));
+      const target = alreadyPaid || !stripeClient.enabled ? 'sprzedane' : 'zakonczone';
+      const updated = await store.update('listings', listing.id, { status: target });
+      return updated || { ...listing, status: target };
     }
     const updated = await store.update('listings', listing.id, { status: 'zakonczone' });
     return updated || { ...listing, status: 'zakonczone' };
@@ -302,8 +334,27 @@ function createApp({ store, env = process.env }) {
 
   // Leniwe zakończenie (bez crona): aktywna aukcja po czasie końca jest
   // finalizowana przy odczytach i przy próbie licytacji.
+  // Zamówienia oczekujące płatności po terminie -> 'niezaplacone'
+  // (aukcja: 48 h; Kup teraz: wygaśnięcie sesji Checkout). Bez automatycznej
+  // odsprzedaży — sprzedawca może wystawić rzecz ponownie ręcznie.
+  async function expireUnpaidOrders() {
+    if (!stripeClient.enabled) return;
+    let orders;
+    try { orders = await store.find('orders', { status: 'oczekuje_platnosci' }); }
+    catch (err) { if (isSchemaMissingError(err)) return; throw err; }
+    const atMs = Date.now();
+    for (const o of orders) {
+      const due = Date.parse(o.payment_due_at || '');
+      if (Number.isFinite(due) && due <= atMs) {
+        try { await store.update('orders', o.id, { status: 'niezaplacone' }); }
+        catch (err) { if (!isSchemaMissingError(err)) throw err; }
+      }
+    }
+  }
+
   function finalizeExpiredAuctions() {
     return withAuctionLock(async () => {
+      await expireUnpaidOrders();
       const state = await auctionState();
       if (!state.bidsAvailable) return state; // częściowa migracja: nie zgadujemy wyniku
       const atMs = Date.now();
@@ -455,6 +506,18 @@ function createApp({ store, env = process.env }) {
     const bids = isAuction(listing) ? (state.bidsByListing.get(listing.id) || []) : [];
     const out = publicListing(listing, images.get(listing.id) || [], favs.has(listing.id), bids);
     out.bids = sortBids(bids).map(publicBid);
+    out.viewerOrder = null;
+    if (viewer) {
+      const mine = (await store.find('orders', { listing_id: listing.id, buyer_id: viewer.id }))
+        .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+      if (mine.length) {
+        const o = mine[0];
+        out.viewerOrder = {
+          id: o.id, status: o.status, pricePence: o.price_pence,
+          paymentDueAt: o.payment_due_at || null, paidAt: o.paid_at || null,
+        };
+      }
+    }
     return { listing: out };
   });
 
@@ -700,7 +763,87 @@ function createApp({ store, env = process.env }) {
     return { status: 201, data: { message } };
   });
 
-  // --- Zamówienia testowe (miejsce pod Stripe) ---
+  // --- Zamówienia i płatności Stripe ---
+  // Bez kluczy Stripe: zamówienia testowe jak dotąd. Z kluczami: Stripe
+  // Checkout, zamówienie 'oczekuje_platnosci', a sprzedane dopiero po
+  // potwierdzeniu płatności (webhook albo weryfikacja sesji przy powrocie).
+  // Pieniądze trafiają na konto Stripe właściciela; wypłata sprzedawcy jest
+  // ręczna (kwota do wypłaty w zamówieniach/panelu) do czasu Stripe Connect.
+  const publicOrder = (o, listingTitle) => ({
+    ...o,
+    listingTitle: listingTitle || null,
+    sellerPayoutPence: o.price_pence - o.commission_pence,
+    testPayment: !stripeClient.enabled || stripeClient.mode === 'test'
+      || ['testowe_oplacone', 'aukcja_testowe_oplacone'].includes(o.status),
+  });
+
+  function siteBaseUrl(req) {
+    const fromEnv = clean(env.PUBLIC_URL || '', 300).replace(/\/$/, '');
+    if (fromEnv) return fromEnv;
+    const proto = (req.headers['x-forwarded-proto'] || 'https').toString().split(',')[0].trim();
+    const host = req.headers.host || 'kopciuszek-uk-server-production.up.railway.app';
+    return `${proto}://${host}`;
+  }
+
+  async function createCheckoutForOrder(req, order, listing, buyer) {
+    const base = siteBaseUrl(req);
+    const session = await stripeClient.createCheckoutSession({
+      orderId: order.id, listingId: listing.id, buyerId: buyer.id, sellerId: listing.seller_id,
+      title: listing.title, amountPence: order.price_pence,
+      successUrl: `${base}/#/platnosc/sukces?session_id={CHECKOUT_SESSION_ID}`,
+      cancelUrl: `${base}/#/platnosc/anulowana?listingId=${encodeURIComponent(listing.id)}`,
+      customerEmail: buyer.email,
+      expiresAtSec: Math.floor((Date.now() + CHECKOUT_SESSION_MS) / 1000),
+    });
+    if (!session || !session.id || !session.url) {
+      throw new HttpError(502, 'Stripe nie utworzył sesji płatności. Spróbuj ponownie.');
+    }
+    const updated = await withPaymentsSchemaGuard(() => store.update('orders', order.id, {
+      stripe_session_id: session.id,
+      // Aukcja: termin 48 h zostaje; Kup teraz: termin = wygaśnięcie sesji.
+      payment_due_at: isAuction(listing) && order.payment_due_at
+        ? order.payment_due_at
+        : new Date(Date.now() + CHECKOUT_SESSION_MS + 5 * 60 * 1000).toISOString(),
+    }));
+    return { order: updated || { ...order, stripe_session_id: session.id }, url: session.url, sessionId: session.id };
+  }
+
+  // Potwierdzenie opłaconej sesji Checkout (webhook albo powrót kupującego).
+  // Idempotentne: drugie wywołanie dla opłaconego zamówienia nic nie zmienia.
+  async function completePaidOrder(session) {
+    const orderId = session && session.metadata && session.metadata.orderId;
+    if (!orderId) return null;
+    const order = await store.get('orders', orderId);
+    if (!order) return null;
+    if (order.status === 'oplacone' || order.status === 'oplacone_wymaga_zwrotu') return order;
+    if (session.payment_status !== 'paid') return order;
+    if (session.amount_total !== order.price_pence || session.currency !== 'gbp') {
+      console.error('Stripe: kwota/waluta sesji nie zgadza się z zamówieniem', order.id);
+      return order;
+    }
+    const listing = await store.get('listings', order.listing_id);
+    let status = 'oplacone';
+    if (listing && listing.status === 'sprzedane') {
+      // Ktoś inny zapłacił pierwszy — ta wpłata wymaga ręcznego zwrotu w Stripe.
+      const others = await store.find('orders', { listing_id: listing.id });
+      if (others.some((o) => o.id !== order.id && o.status === 'oplacone')) status = 'oplacone_wymaga_zwrotu';
+    }
+    const updated = await withPaymentsSchemaGuard(() => store.update('orders', order.id, {
+      status, stripe_session_id: session.id, paid_at: now(),
+    }));
+    if (listing && status === 'oplacone' && listing.status !== 'sprzedane') {
+      await store.update('listings', listing.id, { status: 'sprzedane' });
+    }
+    return updated || { ...order, status };
+  }
+
+  route('GET', '/api/payments/config', async () => ({
+    enabled: stripeClient.enabled,
+    mode: stripeClient.mode,
+    publishableKey: stripeClient.publishableKey,
+    webhookConfigured: stripeClient.webhookConfigured,
+  }));
+
   route('POST', '/api/orders', async (req, body) => {
     const user = await requireUser(req);
     const listing = await store.get('listings', clean(body.listingId, 80));
@@ -710,27 +853,112 @@ function createApp({ store, env = process.env }) {
     if (listing.seller_id === user.id) throw bad('Nie możesz kupić własnego ogłoszenia.');
     if (listing.status !== 'aktywne') throw new HttpError(409, 'Ta rzecz jest już sprzedana.');
     const commission = Math.round(listing.price_pence * COMMISSION_RATE);
-    const order = {
-      id: id(), listing_id: listing.id, buyer_id: user.id, seller_id: listing.seller_id,
-      price_pence: listing.price_pence, commission_pence: commission,
-      status: 'testowe_oplacone', // TODO Stripe: PaymentIntent + webhook zmieni status na 'oplacone'
-      created_at: now(),
-    };
-    await store.insert('orders', order);
-    await store.update('listings', listing.id, { status: 'sprzedane' });
+    if (!stripeClient.enabled) {
+      const order = {
+        id: id(), listing_id: listing.id, buyer_id: user.id, seller_id: listing.seller_id,
+        price_pence: listing.price_pence, commission_pence: commission,
+        status: 'testowe_oplacone', created_at: now(),
+      };
+      await store.insert('orders', order);
+      await store.update('listings', listing.id, { status: 'sprzedane' });
+      return {
+        status: 201,
+        data: {
+          order: publicOrder(order, listing.title),
+          message: 'Zamówienie testowe — prawdziwa płatność Stripe zostanie podpięta w kolejnym kroku.',
+        },
+      };
+    }
+    // Stripe: zamówienie oczekujące + sesja Checkout. Ogłoszenie zostaje
+    // aktywne do potwierdzenia płatności; ponowny klik używa tego samego
+    // zamówienia oczekującego tego kupującego.
+    await expireUnpaidOrders();
+    let [order] = (await store.find('orders', { listing_id: listing.id, buyer_id: user.id }))
+      .filter((o) => o.status === 'oczekuje_platnosci');
+    if (!order) {
+      order = await withPaymentsSchemaGuard(() => store.insert('orders', {
+        id: id(), listing_id: listing.id, buyer_id: user.id, seller_id: listing.seller_id,
+        price_pence: listing.price_pence, commission_pence: commission,
+        status: 'oczekuje_platnosci', stripe_session_id: null, paid_at: null,
+        payment_due_at: new Date(Date.now() + CHECKOUT_SESSION_MS + 5 * 60 * 1000).toISOString(),
+        created_at: now(),
+      }));
+    }
+    const checkout = await createCheckoutForOrder(req, order, listing, user);
     return {
       status: 201,
       data: {
-        order: { ...order, sellerPayoutPence: order.price_pence - commission, testPayment: true },
-        message: 'Zamówienie testowe — prawdziwa płatność Stripe zostanie podpięta w kolejnym kroku.',
+        order: publicOrder(checkout.order, listing.title),
+        checkoutUrl: checkout.url,
+        message: stripeClient.mode === 'live'
+          ? 'Przekierowanie do bezpiecznej płatności Stripe.'
+          : 'Płatność testowa Stripe — użyj karty testowej 4242 4242 4242 4242.',
       },
     };
   });
+
+  // Zapłata za istniejące zamówienie oczekujące (wygrana aukcja / ponowna próba).
+  route('POST', '/api/orders/:id/checkout', async (req, body, params) => {
+    const user = await requireUser(req);
+    if (!stripeClient.enabled) throw new HttpError(503, 'Płatności Stripe nie są jeszcze podpięte.');
+    await finalizeExpiredAuctions();
+    const order = await store.get('orders', params.id);
+    if (!order) throw notFound('Zamówienie nie istnieje.');
+    if (order.buyer_id !== user.id) throw forbidden('To zamówienie nie należy do Ciebie.');
+    if (order.status === 'oplacone') throw new HttpError(409, 'To zamówienie jest już opłacone.');
+    if (order.status !== 'oczekuje_platnosci') {
+      throw new HttpError(409, 'Tego zamówienia nie można już opłacić (termin minął albo zostało zamknięte).');
+    }
+    const listing = await store.get('listings', order.listing_id);
+    if (!listing) throw notFound('Ogłoszenie nie istnieje.');
+    if (!isAuction(listing) && listing.status !== 'aktywne') {
+      throw new HttpError(409, 'Ta rzecz jest już sprzedana.');
+    }
+    const checkout = await createCheckoutForOrder(req, order, listing, user);
+    return { order: publicOrder(checkout.order, listing.title), checkoutUrl: checkout.url };
+  });
+
+  // Powrót ze Stripe: weryfikacja sesji przez API (działa też bez webhooka).
+  route('POST', '/api/checkout/verify', async (req, body) => {
+    const user = await requireUser(req);
+    if (!stripeClient.enabled) throw new HttpError(503, 'Płatności Stripe nie są jeszcze podpięte.');
+    const sessionId = clean(body.sessionId, 200);
+    if (!sessionId) throw bad('Brak identyfikatora sesji płatności.');
+    const session = await stripeClient.retrieveCheckoutSession(sessionId);
+    const orderId = session && session.metadata && session.metadata.orderId;
+    const existing = orderId ? await store.get('orders', orderId) : null;
+    if (!existing || existing.buyer_id !== user.id) throw notFound('Zamówienie nie istnieje.');
+    const order = await completePaidOrder(session);
+    const listing = await store.get('listings', order.listing_id);
+    return { order: publicOrder(order, listing && listing.title), paid: order.status === 'oplacone' };
+  });
+
+  // Webhook Stripe: surowe body + weryfikacja podpisu (gdy secret ustawiony).
+  route('POST', '/api/stripe/webhook', async (req, body, params, query, rawBody) => {
+    if (!stripeClient.enabled) throw new HttpError(503, 'Płatności Stripe nie są jeszcze podpięte.');
+    if (stripeClient.webhookConfigured) {
+      const ok = stripeClient.verifyWebhookSignature(rawBody || '', req.headers['stripe-signature']);
+      if (!ok) throw new HttpError(400, 'Nieprawidłowy podpis webhooka Stripe.');
+    }
+    const event = body || {};
+    if (event.type === 'checkout.session.completed' && event.data && event.data.object) {
+      await completePaidOrder(event.data.object);
+    }
+    return { received: true };
+  });
+
   route('GET', '/api/orders', async (req) => {
     const user = await requireUser(req);
     await finalizeExpiredAuctions();
     const orders = (await store.all('orders')).filter((o) => o.buyer_id === user.id || o.seller_id === user.id);
-    return { orders };
+    const titles = new Map();
+    for (const o of orders) {
+      if (!titles.has(o.listing_id)) {
+        const l = await store.get('listings', o.listing_id);
+        titles.set(o.listing_id, l ? l.title : null);
+      }
+    }
+    return { orders: orders.map((o) => publicOrder(o, titles.get(o.listing_id))) };
   });
 
   // --- Asystent AI do paczek (publiczny, regułowy) ---
@@ -755,8 +983,17 @@ function createApp({ store, env = process.env }) {
       auctionsActive: listings.filter((l) => l.status === 'aktywne' && isAuction(l)).length,
       listingsDemo: listings.filter((l) => l.is_demo).length,
       orders: orders.length,
-      turnoverPence: orders.reduce((s, o) => s + o.price_pence, 0),
-      commissionPence: orders.reduce((s, o) => s + o.commission_pence, 0),
+      ordersPending: orders.filter((o) => o.status === 'oczekuje_platnosci').length,
+      ordersPaid: orders.filter((o) => PAID_ORDER_STATUSES.includes(o.status)).length,
+      turnoverPence: orders.filter((o) => PAID_ORDER_STATUSES.includes(o.status))
+        .reduce((s, o) => s + o.price_pence, 0),
+      commissionPence: orders.filter((o) => PAID_ORDER_STATUSES.includes(o.status))
+        .reduce((s, o) => s + o.commission_pence, 0),
+      // Wypłaty sprzedawcom są ręczne do czasu Stripe Connect.
+      payoutDuePence: orders.filter((o) => o.status === 'oplacone')
+        .reduce((s, o) => s + (o.price_pence - o.commission_pence), 0),
+      paymentsEnabled: stripeClient.enabled,
+      paymentsMode: stripeClient.mode,
     };
   });
   route('GET', '/api/admin/users', async (req) => {
@@ -824,6 +1061,7 @@ function createApp({ store, env = process.env }) {
       const params = {};
       matched.regex.exec(url.pathname).slice(1).forEach((v, i) => { params[matched.keys[i]] = v; });
       let body = {};
+      let rawBodyText = '';
       if (['POST', 'PUT', 'PATCH'].includes(req.method)) {
         const chunks = [];
         let size = 0;
@@ -833,11 +1071,12 @@ function createApp({ store, env = process.env }) {
           chunks.push(chunk);
         }
         const raw = Buffer.concat(chunks).toString('utf8');
+        rawBodyText = raw;
         if (raw) {
           try { body = JSON.parse(raw); } catch { throw bad('Nieprawidłowy JSON.'); }
         }
       }
-      const result = await matched.handler(req, body, params, url.searchParams);
+      const result = await matched.handler(req, body, params, url.searchParams, rawBodyText);
       if (result && result.status && result.data) return send(result.status, result.data);
       return send(200, result || {});
     } catch (err) {
