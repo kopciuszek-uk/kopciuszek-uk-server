@@ -7,6 +7,7 @@ const { hashPassword, verifyPassword, signToken, verifyToken } = require('./auth
 const { analyzeParcel, answerQuestion } = require('./parcel');
 const { createStripeClient } = require('./stripe');
 const { createParcel2GoClient } = require('./parcel2go');
+const { translateServerMessage } = require('./i18n');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const STATIC_TYPES = {
@@ -31,6 +32,29 @@ const ANTI_SNIPING_MS = 2 * 60 * 1000;
 const AUCTION_PAYMENT_DUE_MS = 48 * 60 * 60 * 1000; // zwycięzca aukcji płaci w 48 h
 const CHECKOUT_SESSION_MS = 30 * 60 * 1000; // sesja Stripe Checkout ważna 30 min
 const PAID_ORDER_STATUSES = ['oplacone', 'testowe_oplacone', 'aukcja_testowe_oplacone'];
+
+// Tłumaczenie komunikatów serwera (nagłówek x-kop-lang: en): w odpowiedziach
+// JSON tłumaczymy WYŁĄCZNIE pola error/message/errorMessage (także
+// zagnieżdżone, np. parcel.errorMessage). Treści użytkowników (tytuły i opisy
+// ogłoszeń, wiadomości czatu w polu body, nazwy użytkowników, bio, adresy)
+// oraz pozostałe pola zostają bez zmian. Dla polskiego (brak nagłówka albo
+// inna wartość niż 'en') odpowiedź jest identyczna jak wcześniej.
+const TRANSLATABLE_FIELDS = new Set(['error', 'message', 'errorMessage']);
+function translateResponseMessages(value, lang) {
+  if (lang !== 'en' || !value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    for (const item of value) translateResponseMessages(item, lang);
+    return value;
+  }
+  for (const [key, val] of Object.entries(value)) {
+    if (TRANSLATABLE_FIELDS.has(key) && typeof val === 'string') {
+      value[key] = translateServerMessage(val, lang);
+    } else if (val && typeof val === 'object') {
+      translateResponseMessages(val, lang);
+    }
+  }
+  return value;
+}
 
 const id = () => crypto.randomUUID();
 const now = () => new Date().toISOString();
@@ -1860,18 +1884,21 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
   const server = http.createServer(async (req, res) => {
     const origin = req.headers.origin;
     const corsOrigin = corsOrigins.includes('*') ? '*' : (corsOrigins.includes(origin) ? origin : corsOrigins[0]);
+    // Język komunikatów: tylko dokładne 'en' włącza angielski, brak/inna
+    // wartość nagłówka = polski jak dotychczas.
+    const lang = req.headers['x-kop-lang'] === 'en' ? 'en' : 'pl';
     const send = (status, data) => {
       res.writeHead(status, {
         'Content-Type': 'application/json; charset=utf-8',
         'Access-Control-Allow-Origin': corsOrigin || '*',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Kop-Lang',
         'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS',
         'X-Content-Type-Options': 'nosniff',
         'X-Frame-Options': 'DENY',
         'Referrer-Policy': 'no-referrer',
         'Cache-Control': 'no-store',
       });
-      res.end(JSON.stringify(data));
+      res.end(JSON.stringify(translateResponseMessages(data, lang)));
     };
     try {
       if (req.method === 'OPTIONS') return send(204, {});
