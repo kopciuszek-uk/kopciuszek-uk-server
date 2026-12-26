@@ -1,7 +1,18 @@
 'use strict';
 const http = require('node:http');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 const { hashPassword, verifyPassword, signToken, verifyToken } = require('./auth');
+
+const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const STATIC_TYPES = {
+  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8', '.webp': 'image/webp',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon', '.json': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+};
 
 const CATEGORIES = ['damskie', 'meskie', 'dzieciece', 'buty', 'akcesoria'];
 const CONDITIONS = ['nowy_z_metka', 'nowy_bez_metki', 'bardzo_dobry', 'dobry', 'dostateczny'];
@@ -492,6 +503,28 @@ function createApp({ store, env = process.env }) {
     try {
       if (req.method === 'OPTIONS') return send(204, {});
       const url = new URL(req.url, 'http://localhost');
+      // Strona internetowa (public/): / pokazuje aplikację, /api/* i /health bez zmian.
+      if (req.method === 'GET' && url.pathname !== '/health' && !url.pathname.startsWith('/api/')) {
+        const rel = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname.slice(1));
+        const filePath = path.normalize(path.join(PUBLIC_DIR, rel));
+        if (filePath.startsWith(PUBLIC_DIR + path.sep) && STATIC_TYPES[path.extname(filePath)]
+            && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          res.writeHead(200, {
+            'Content-Type': STATIC_TYPES[path.extname(filePath)],
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer',
+            'Cache-Control': path.extname(filePath) === '.html' ? 'no-cache' : 'public, max-age=3600',
+          });
+          return res.end(fs.readFileSync(filePath));
+        }
+        // Nieznana ścieżka strony -> aplikacja (routing po stronie przeglądarki).
+        const indexPath = path.join(PUBLIC_DIR, 'index.html');
+        if (fs.existsSync(indexPath)) {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache' });
+          return res.end(fs.readFileSync(indexPath));
+        }
+        throw notFound('Nie ma takiej ścieżki.');
+      }
       const matched = routes.find((r) => r.method === req.method && r.regex.test(url.pathname));
       if (!matched) throw notFound('Nie ma takiej ścieżki API.');
       const params = {};
