@@ -519,6 +519,198 @@ async function main() {
       }
     }
 
+
+    // --- Paczki Parcel2Go (mock, bez sieci i prawdziwych kluczy) ---
+    {
+      const { createParcel2GoClient } = require('../src/parcel2go');
+      const disabled = createParcel2GoClient({});
+      ok('parcel2go bez kluczy: wyłączony, marża domyślna £2.50',
+        disabled.enabled === false && disabled.markupPence === 250 && disabled.mode === 'sandbox');
+
+      // Podpis webhooka Standard Webhooks (whsec_ + base64)
+      const p2gSecret = 'whsec_' + Buffer.from('sekret-testowy-parcel2go').toString('base64');
+      const sigClient = createParcel2GoClient({
+        PARCEL2GO_CLIENT_ID: 'id', PARCEL2GO_CLIENT_SECRET: 'secret',
+        PARCEL2GO_WEBHOOK_SECRET: p2gSecret,
+      });
+      const signP2g = (raw, idH = 'evt_1', ts = Math.floor(Date.now() / 1000)) => {
+        const key = Buffer.from(p2gSecret.slice(6), 'base64');
+        const sig = crypto.createHmac('sha256', key).update(`${idH}.${ts}.${raw}`).digest('base64');
+        return { 'webhook-id': idH, 'webhook-timestamp': String(ts), 'webhook-signature': `v1,${sig}` };
+      };
+      ok('parcel2go webhook: poprawny podpis przechodzi',
+        sigClient.verifyWebhookSignature('{"a":1}', signP2g('{"a":1}')) === true);
+      ok('parcel2go webhook: zmienione body odrzucone',
+        sigClient.verifyWebhookSignature('{"a":2}', signP2g('{"a":1}')) === false);
+
+      // Mock klienta Parcel2Go + mock Stripe (metadata paczki)
+      const p2gCalls = [];
+      const mockP2g = {
+        enabled: true, mode: 'sandbox', markupPence: 250, webhookConfigured: true,
+        verifyWebhookSignature: sigClient.verifyWebhookSignature,
+        async quote(args) {
+          p2gCalls.push(['quote', args]);
+          return [{
+            Service: { Slug: 'dpd-drop-off', Name: 'DPD Drop-off', CourierName: 'DPD', CollectionType: 'Shop', DeliveryType: 'Door' },
+            TotalPrice: 12.34, Collection: '2027-01-05T00:00:00',
+            EstimatedDeliveryDate: '2027-01-09T00:00:00', RequiresCustoms: true,
+            ItemSkuRequirements: { IsRequired: false },
+            ManufacturerIdRequirements: { IsRequired: false },
+            BarcodeRequirements: { IsRequired: false },
+          }];
+        },
+        async createOrder(body) {
+          p2gCalls.push(['createOrder', body]);
+          return {
+            OrderId: '9001', Hash: 'hash-order',
+            Links: { PayWithPrePay: 'https://sandbox.parcel2go.com/api/orders/9001/paywithprepay?hash=abc%3D' },
+            OrderlineIdMap: [{ Hash: 'hash-line', OrderLineId: '7001', ItemId: body.Items[0].Id }],
+            TotalPrice: 12.34,
+          };
+        },
+        async payWithPrePay(link) {
+          p2gCalls.push(['payWithPrePay', link]);
+          return { Links: [{ Name: 'labels-a4', Link: 'https://sandbox.parcel2go.com/label/order?media=0&orderid=9001&hash=x' }] };
+        },
+        async tracking(orderLineId) {
+          p2gCalls.push(['tracking', orderLineId]);
+          return { Stage: 'InTransit', EstimatedDeliveryDate: '2027-01-09T00:00:00', Results: [] };
+        },
+      };
+      const parcelSessions = new Map();
+      let parcelSessionSeq = 0;
+      const mockStripe2 = {
+        enabled: true, mode: 'test', publishableKey: 'pk_test_mock', webhookConfigured: true,
+        verifyWebhookSignature: () => true,
+        async createCheckoutSession(args) {
+          const session = {
+            id: `cs_parcel_${++parcelSessionSeq}`,
+            url: `https://checkout.stripe.com/c/pay/cs_parcel_${parcelSessionSeq}`,
+            payment_status: 'unpaid', amount_total: args.amountPence, currency: 'gbp',
+            metadata: { ...(args.metadata || {}), orderId: args.orderId }, _args: args,
+          };
+          parcelSessions.set(session.id, session);
+          return session;
+        },
+        async retrieveCheckoutSession(sessionId) { return parcelSessions.get(sessionId); },
+      };
+      const store3 = new SqliteStore(':memory:');
+      const server3 = createApp({ store: store3, env, stripe: mockStripe2, parcel2go: mockP2g });
+      await new Promise((res3) => server3.listen(0, res3));
+      const base3 = `http://127.0.0.1:${server3.address().port}`;
+      const call3 = async (method, path, { token, body, raw, headers } = {}) => {
+        const res = await fetch(base3 + path, {
+          method,
+          headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(headers || {}) },
+          body: raw !== undefined ? raw : (body === undefined ? undefined : JSON.stringify(body)),
+        });
+        return { status: res.status, data: await res.json().catch(() => ({})) };
+      };
+      try {
+        r = await call3('GET', '/api/parcels/config');
+        ok('parcels config: włączone, sandbox, marża 250',
+          r.data.enabled === true && r.data.mode === 'sandbox' && r.data.markupPence === 250);
+
+        const quoteBody = {
+          fromPostcode: 'RG12 7BD', toPostcode: '89-500', exportReason: 'prezent',
+          weightKg: 2, lengthCm: 40, widthCm: 30, heightCm: 20, valueGbp: 30,
+        };
+        r = await call3('POST', '/api/parcels/quote', { body: quoteBody });
+        ok('wycena: cena etykiety + marża = suma, źródło parcel2go',
+          r.status === 200 && r.data.source === 'parcel2go'
+          && r.data.services[0].labelPricePence === 1234
+          && r.data.services[0].markupPence === 250
+          && r.data.services[0].totalPence === 1484);
+
+        r = await call3('POST', '/api/auth/register', { body: { email: 'nadawca@example.com', password: 'haslo-nadawcy', username: 'Nadawca', city: 'Bracknell' } });
+        const senderToken = r.data.token;
+        const orderBody = {
+          ...quoteBody, serviceSlug: 'dpd-drop-off', collectionDate: '2027-01-05',
+          sender: { name: 'Jan Nadawca', email: 'nadawca@example.com', phone: '07574627677', property: '1A', street: 'Rectory Close', town: 'Bracknell', postcode: 'RG12 7BD' },
+          recipient: { name: 'Anna Odbiorca', email: 'anna@example.com', phone: '+48600100200', property: '5', street: 'Zamkowa', town: 'Tuchola', postcode: '89-500' },
+          contents: { description: 'used clothes', quantity: 2, tariffCode: '630900', originCountry: 'GBR' },
+        };
+        r = await call3('POST', '/api/parcels/order', { body: orderBody });
+        ok('zamówienie paczki bez logowania odrzucone (401)', r.status === 401);
+        r = await call3('POST', '/api/parcels/order', { token: senderToken, body: orderBody });
+        ok('zamówienie paczki: oczekuje płatności + Checkout na £14.84',
+          r.status === 201 && r.data.parcel.status === 'oczekuje_platnosci'
+          && r.data.parcel.totalPence === 1484
+          && /^https:\/\/checkout\.stripe\.com\//.test(r.data.checkoutUrl));
+        const parcelId = r.data.parcel.id;
+        ok('etykieta NIE kupiona przed płatnością',
+          !p2gCalls.some((c) => c[0] === 'createOrder' || c[0] === 'payWithPrePay'));
+        const parcelSession = [...parcelSessions.values()].find((x) => x.metadata.parcelId === parcelId);
+        ok('sesja Stripe paczki: metadata kind=parcel, powrót na #/paczka/sukces',
+          parcelSession.metadata.kind === 'parcel'
+          && parcelSession._args.successUrl.includes('/#/paczka/sukces?session_id={CHECKOUT_SESSION_ID}'));
+
+        // Verify przed zapłatą: nadal bez etykiety
+        r = await call3('POST', '/api/parcels/verify', { token: senderToken, body: { sessionId: parcelSession.id } });
+        ok('verify paczki przed zapłatą: paid=false, brak etykiety',
+          r.status === 200 && r.data.paid === false && r.data.parcel.status === 'oczekuje_platnosci'
+          && !p2gCalls.some((c) => c[0] === 'createOrder'));
+
+        // Zapłata -> webhook Stripe -> dopiero teraz zamówienie + PrePay + etykieta
+        parcelSession.payment_status = 'paid';
+        const parcelEventRaw = JSON.stringify({ type: 'checkout.session.completed', data: { object: parcelSession } });
+        r = await call3('POST', '/api/stripe/webhook', { raw: parcelEventRaw, headers: { 'Stripe-Signature': 'mock' } });
+        ok('webhook Stripe paczki przyjęty', r.status === 200);
+        r = await call3('GET', `/api/parcels/${parcelId}`, { token: senderToken });
+        ok('po zapłacie: etykieta gotowa, link PDF, śledzenie odświeżone',
+          r.data.parcel.status === 'etykieta_gotowa'
+          && /label\/order/.test(r.data.parcel.labelUrl)
+          && r.data.parcel.p2gOrderLineId === '7001'
+          && r.data.parcel.trackingStage === 'InTransit');
+        const createCall = p2gCalls.find((c) => c[0] === 'createOrder');
+        ok('zamówienie Parcel2Go: dane celne Gift, POL, zawartość i wartość',
+          createCall[1].Items[0].ExportReason === 'Gift'
+          && createCall[1].Items[0].Parcels[0].DeliveryAddress.CountryIsoCode === 'POL'
+          && createCall[1].Items[0].Parcels[0].Contents[0].Description === 'used clothes'
+          && createCall[1].Items[0].Parcels[0].Contents[0].EstimatedValue === 30);
+        // Idempotencja: drugi webhook nie kupuje drugiej etykiety
+        r = await call3('POST', '/api/stripe/webhook', { raw: parcelEventRaw, headers: { 'Stripe-Signature': 'mock' } });
+        ok('webhook paczki idempotentny (jedno zamówienie Parcel2Go)',
+          r.status === 200 && p2gCalls.filter((c) => c[0] === 'createOrder').length === 1
+          && p2gCalls.filter((c) => c[0] === 'payWithPrePay').length === 1);
+
+        // Webhook śledzenia Parcel2Go: zły podpis odrzucony, dobry aktualizuje status
+        const trackingRaw = JSON.stringify({
+          Id: 'evt-track-1', Timestamp: new Date().toISOString(), Type: 'Tracking',
+          Payload: { OrderLineId: 7001, TrackingStage: 'Delivered', Dates: { Delivered: '2027-01-09T10:00:00Z' } },
+        });
+        r = await call3('POST', '/api/parcel2go/webhook', { raw: trackingRaw, headers: signP2g('{"inne":1}') });
+        ok('webhook Parcel2Go ze złym podpisem odrzucony (400)', r.status === 400);
+        r = await call3('POST', '/api/parcel2go/webhook', { raw: trackingRaw, headers: signP2g(trackingRaw) });
+        ok('webhook śledzenia przyjęty', r.status === 200 && r.data.received === true);
+        r = await call3('GET', '/api/parcels', { token: senderToken });
+        ok('lista paczek: status doręczona po webhooku',
+          r.data.parcels.length === 1 && r.data.parcels[0].trackingStage === 'Delivered');
+      } finally {
+        server3.close();
+      }
+
+      // Bez kluczy Parcel2Go: tryb przykładowy, zamówienie odrzucone 503
+      const store4 = new SqliteStore(':memory:');
+      const server4 = createApp({ store: store4, env, stripe: mockStripe2, parcel2go: disabled });
+      await new Promise((res4) => server4.listen(0, res4));
+      const base4 = `http://127.0.0.1:${server4.address().port}`;
+      try {
+        let res4 = await fetch(`${base4}/api/parcels/config`);
+        let data4 = await res4.json();
+        ok('bez kluczy: config enabled=false', data4.enabled === false && data4.parcel2goEnabled === false);
+        res4 = await fetch(`${base4}/api/parcels/quote`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fromPostcode: 'RG12 7BD', toPostcode: '89-500', weightKg: 2, lengthCm: 40, widthCm: 30, heightCm: 20, valueGbp: 30 }),
+        });
+        data4 = await res4.json();
+        ok('bez kluczy: wycena oznaczona jako przykładowa, bez usług',
+          data4.enabled === false && data4.source === 'przykladowe' && data4.services.length === 0);
+      } finally {
+        server4.close();
+      }
+    }
+
     console.log(`\nWszystkie testy przeszły: ${passed}/${passed}`);
   } finally {
     server.close();
