@@ -45,7 +45,11 @@ przeniesiemy je do Supabase Storage.
 | `GET /api/sellers/:username` | profil sprzedawcy i jego ogłoszenia | — |
 | `GET/POST/DELETE /api/favourites[/:listingId]` | ulubione | tak |
 | `POST /api/threads`, `GET /api/threads`, `GET/POST /api/threads/:id/messages` | czat kupujący–sprzedawca | tak |
-| `POST /api/orders` | testowe „Kup teraz”, prowizja 10% (aukcje odrzuca) | tak |
+| `POST /api/orders` | „Kup teraz”: ze Stripe tworzy zamówienie oczekujące + sesję Checkout (`checkoutUrl`), bez kluczy zamówienie testowe; prowizja 10% | tak |
+| `POST /api/orders/:id/checkout` | sesja Stripe Checkout dla zamówienia oczekującego (np. wygrana aukcja) | tak (kupujący) |
+| `POST /api/checkout/verify` | weryfikacja sesji Checkout po powrocie ze Stripe | tak |
+| `POST /api/stripe/webhook` | webhook Stripe (`checkout.session.completed`, podpis HMAC) | Stripe |
+| `GET /api/payments/config` | czy płatności Stripe są podpięte i w jakim trybie | — |
 | `GET /api/orders` | moje zakupy i sprzedaże (też wygrane aukcje) | tak |
 | `POST /api/listings` z `saleType: "aukcja"`, `auctionDurationDays: 1\|3\|5\|7` | wystaw aukcję (cena = wywoławcza) | tak |
 | `POST /api/listings/:id/bids` | licytuj (`amountPence` albo `amountGbp`) | tak |
@@ -59,8 +63,62 @@ wszystkich pól, limit 2 MB na zdjęcie i 5 zdjęć, edycja tylko własnych
 ogłoszeń, czat tylko dla uczestników, panel tylko dla roli `admin`,
 rate limiting (logowanie, rejestracja, wystawianie, wiadomości), CORS,
 nagłówki bezpieczeństwa, sekrety wyłącznie ze zmiennych środowiskowych.
-Płatności są testowe (`status: testowe_oplacone`) — w kodzie jest
-oznaczone miejsce pod Stripe (PaymentIntent + webhook).
+Płatności: Stripe Checkout (patrz sekcja „Płatności Stripe” poniżej).
+Bez kluczy Stripe zamówienia są testowe (`status: testowe_oplacone`).
+
+## Płatności Stripe
+
+Kod jest gotowy na tryb testowy i live bez zmian — decydują klucze.
+Bez `STRIPE_SECRET_KEY` strona działa jak dotąd (zamówienia testowe
+oznaczone na stronie). Z kluczami `sk_test_` działa Stripe test
+(karta testowa **4242 4242 4242 4242**, dowolna przyszła data i CVC),
+z `sk_live_` prawdziwe pieniądze. Kwoty liczy tylko serwer z bazy.
+
+Przepływ: „Zapłać kartą” / „Kup teraz” → zamówienie
+`oczekuje_platnosci` → hostowana strona Stripe Checkout (karta,
+Apple Pay / Google Pay, jeśli włączone w panelu Stripe) → powrót na
+`#/platnosc/sukces` albo `#/platnosc/anulowana`. Ogłoszenie staje się
+„sprzedane” dopiero po potwierdzeniu płatności: webhook
+`checkout.session.completed` (weryfikacja podpisu) albo — jako
+fallback bez webhooka — weryfikacja sesji przez API przy powrocie
+kupującego (`POST /api/checkout/verify`). Potwierdzenie jest
+idempotentne. Zwycięzca aukcji ma **48 godzin** na zapłatę (przycisk
+„Zapłać kartą” przy ogłoszeniu i w zamówieniach); po terminie
+zamówienie dostaje status `niezaplacone`, a rzecz trzeba wystawić
+ponownie ręcznie (brak automatycznej odsprzedaży w tej wersji).
+
+Prowizja platformy to 10%. **Ograniczenie tej wersji:** pieniądze
+trafiają na konto Stripe właściciela (Dawida) — nie ma jeszcze
+Stripe Connect, więc wypłaty sprzedawcom są **ręczne**. Kwota do
+wypłaty (cena − prowizja) jest widoczna w zamówieniach sprzedawcy
+i w panelu właściciela. Automatyczne wypłaty do sprzedawców
+wymagają kont Stripe Connect dla sprzedawców (osobny etap).
+
+### Kroki dla Dawida (jednorazowo)
+
+1. **Migracja bazy:** Supabase → SQL Editor → New query → wklej blok
+   „MIGRACJA: płatności Stripe” z końca `db/schema.sql` → Run.
+   Zrób to przed wklejeniem kluczy; do czasu migracji próba płatności
+   zwraca czytelny błąd 503, a reszta strony działa bez zmian.
+2. **Klucze:** panel Stripe → **Developers → API keys**. Najpierw
+   klucze testowe (`pk_test_…`, `sk_test_…`), po aktywacji konta
+   klucze live (`pk_live_…`, `sk_live_…`).
+3. **Railway:** usługa `kopciuszek-uk-server` → **Variables** → dodaj
+   `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY` (wartości wklejasz
+   sam, nigdy na czacie ani do repozytorium). Railway sam restartuje
+   usługę.
+4. **Webhook (zalecany):** panel Stripe → **Developers → Webhooks**
+   → **Add endpoint** → URL:
+   `https://kopciuszek-uk-server-production.up.railway.app/api/stripe/webhook`,
+   zdarzenie: **`checkout.session.completed`** → po utworzeniu skopiuj
+   **Signing secret** (`whsec_…`) do Railway jako
+   `STRIPE_WEBHOOK_SECRET`. Uwaga: webhook testowy i live to osobne
+   endpointy/sekrety — przy przejściu na live utwórz endpoint jeszcze
+   raz w trybie live i podmień sekret.
+5. **Test:** kup coś kartą testową 4242… i sprawdź, czy zamówienie
+   zmienia status na „opłacone”, a ogłoszenie na „sprzedane”.
+   Dopiero potem podmień klucze na live.
+
 
 ## Uruchomienie lokalne i testy
 
@@ -69,7 +127,7 @@ cd kopciuszek-uk-server
 JWT_SECRET=losowy-sekret-min-16-znakow SEED_DEMO=true \
 ADMIN_EMAIL=twoj@email ADMIN_PASSWORD=mocne-haslo npm start
 # serwer: http://localhost:3000/health
-npm test   # test end-to-end: 70 sprawdzeń, SQLite w pamięci
+npm test   # test end-to-end: 96 sprawdzeń, SQLite w pamięci, mock Stripe
 ```
 
 ## Wdrożenie krok po kroku (robi Dawid, ok. 15 minut, koszt 0 zł)
