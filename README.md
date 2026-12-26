@@ -45,8 +45,12 @@ przeniesiemy je do Supabase Storage.
 | `GET /api/sellers/:username` | profil sprzedawcy i jego ogłoszenia | — |
 | `GET/POST/DELETE /api/favourites[/:listingId]` | ulubione | tak |
 | `POST /api/threads`, `GET /api/threads`, `GET/POST /api/threads/:id/messages` | czat kupujący–sprzedawca | tak |
-| `POST /api/orders` | testowe „Kup teraz”, prowizja 10% | tak |
-| `GET /api/orders` | moje zakupy i sprzedaże | tak |
+| `POST /api/orders` | testowe „Kup teraz”, prowizja 10% (aukcje odrzuca) | tak |
+| `GET /api/orders` | moje zakupy i sprzedaże (też wygrane aukcje) | tak |
+| `POST /api/listings` z `saleType: "aukcja"`, `auctionDurationDays: 1\|3\|5\|7` | wystaw aukcję (cena = wywoławcza) | tak |
+| `POST /api/listings/:id/bids` | licytuj (`amountPence` albo `amountGbp`) | tak |
+| `POST /api/parcel-assistant` | asystent paczek: kategorie, pakowanie, cło, przykładowe ceny | — |
+| `POST /api/parcel-assistant/ask` | pytania do asystenta paczek (regułowe odpowiedzi PL) | — |
 | `GET /api/admin/overview`, `GET /api/admin/users` | panel właściciela | admin |
 | `DELETE /api/admin/listings/:id`, `POST /api/admin/remove-demo` | moderacja | admin |
 
@@ -65,7 +69,7 @@ cd kopciuszek-uk-server
 JWT_SECRET=losowy-sekret-min-16-znakow SEED_DEMO=true \
 ADMIN_EMAIL=twoj@email ADMIN_PASSWORD=mocne-haslo npm start
 # serwer: http://localhost:3000/health
-npm test   # test end-to-end: 30 sprawdzeń, SQLite w pamięci
+npm test   # test end-to-end: 70 sprawdzeń, SQLite w pamięci
 ```
 
 ## Wdrożenie krok po kroku (robi Dawid, ok. 15 minut, koszt 0 zł)
@@ -168,3 +172,49 @@ dla admina (statystyki, użytkownicy, usuwanie ogłoszeń i przykładów).
 
 Wdrożenie: wgraj na GitHub `public/` (4 pliki) i zmieniony `src/app.js`
 (serwowanie statycznych plików) — Railway przebuduje usługę z gałęzi main.
+
+## Aukcje i asystent paczek (dodane 26.12.2026)
+
+**Aukcje.** Ogłoszenie może być `kup_teraz` (jak dotąd) albo `aukcja`
+(czas trwania 1/3/5/7 dni, cena = wywoławcza). Licytacja przez
+`POST /api/listings/:id/bids`: pierwsza oferta co najmniej cena
+wywoławcza, kolejne co najmniej aktualna + krok (£0.50 poniżej £20,
+inaczej £1), maksimum £1000, nie wolno licytować własnej aukcji ani
+ogłoszeń przykładowych. Oferta w ostatnich 2 minutach przedłuża koniec
+o 2 minuty (anty-sniping). Po pierwszej ofercie nie można zmienić ceny,
+typu sprzedaży ani czasu zakończenia. Zakończenie jest leniwe (bez
+crona): przy odczycie listy/szczegółów/sprzedawcy/ulubionych/zamówień/
+panelu oraz przy próbie licytacji aukcja po czasie jest finalizowana —
+zwycięzca dostaje testowe zamówienie `aukcja_testowe_oplacone`
+(prowizja 10%, jak przy Kup teraz; płatność nadal testowa, pod Stripe),
+a aukcja bez ofert dostaje status `zakonczone` i znika z listy
+aktywnych. „Kup teraz” na aukcji jest odrzucane.
+
+**Migracja bazy (wymagana raz, robi Dawid).** Produkcja działa na
+Supabase przez REST, który nie pozwala tworzyć tabel/kolumn, więc przed
+pierwszą aukcją wklej w Supabase SQL Editor blok **„MIGRACJA: aukcje”**
+z końca pliku `db/schema.sql` (idempotentny, można uruchomić ponownie).
+Do czasu migracji zwykłe ogłoszenia, logowanie, czat i zamówienia
+działają jak dotąd (serwer nie wysyła nowych kolumn przy zwykłych
+ogłoszeniach i nie odpytuje tabeli `bids`), a próba wystawienia aukcji
+albo licytacji zwraca czytelny polski błąd 503 o potrzebnej
+aktualizacji bazy. Lokalnie SQLite tworzy tabelę `bids` i kolumny
+aukcyjne automatycznie.
+
+**Asystent AI do paczek.** `POST /api/parcel-assistant` (publiczny,
+rate limit) przyjmuje opis zawartości, kierunek `uk_pl`/`pl_uk`, wagę,
+wymiary i wartość, a zwraca rozpoznane kategorie (słowa kluczowe PL/EN:
+ubrania, elektronika, baterie/powerbank, kosmetyki/perfume, żywność,
+leki, szkło, alkohol, dokumenty itd.), ostrzeżenia (baterie litowe,
+płyny/łatwopalne perfumy, mięso/nabiał po Brexicie, leki), wskazówki
+pakowania, zasady odprawy UK–UE (deklaracja CN22/CN23, dokładny opis
+i wartość, prezent do €45 do UE / £39 do UK, możliwe cło/VAT odbiorcy,
+EORI dla firm) oraz przykładowe ceny InPost/DPD/DHL/Royal Mail zależne
+od wagi rozliczeniowej (większa z rzeczywistej i objętościowej
+L×W×H/5000) z tagami najtańsza/najszybsza/najbliższy punkt.
+`POST /api/parcel-assistant/ask` odpowiada regułowo po polsku na pytania
+o baterie, żywność, leki, kosmetyki, alkohol, cło/VAT, pakowanie,
+czas wysyłki, śledzenie, etykietę, zakazane przedmioty, wymiary/wagę
+i zwroty; poza zakresem uczciwie mówi, że tego jeszcze nie wie.
+Ceny przewoźników są **przykładowe/testowe** — prawdziwe ceny, etykiety
+i śledzenie wymagają umowy z przewoźnikiem lub pośrednikiem.
