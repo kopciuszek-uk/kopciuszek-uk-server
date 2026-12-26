@@ -8,6 +8,10 @@ const app = document.getElementById('app');
 const CATEGORIES = { damskie: 'Damskie', meskie: 'Męskie', dzieciece: 'Dziecięce', buty: 'Buty', akcesoria: 'Akcesoria' };
 const CONDITIONS = { nowy_z_metka: 'Nowy z metką', nowy_bez_metki: 'Nowy bez metki', bardzo_dobry: 'Bardzo dobry', dobry: 'Dobry', dostateczny: 'Dostateczny' };
 const DELIVERY = { wysylka: 'Wysyłka', odbior: 'Odbiór osobisty', oba: 'Wysyłka lub odbiór' };
+/* Wysyłka sprzedanych ubrań: na razie sprzedawca nadaje sam (poczta z kartką
+   i znaczkami albo etykieta kurierska); etykiety w aplikacji po Parcel2Go. */
+const SHIPPING_NOTE_SELLER = '📦 Wysyłkę organizujesz sam/sama: możesz nadać paczkę na poczcie z kartką z adresem i znaczkami albo kupić etykietę kurierską za niewielką opłatę. Koszt wysyłki dolicz do ceny albo ustal z kupującym na czacie. Etykiety prosto w aplikacji — wkrótce.';
+const SHIPPING_NOTE_BUYER = '📦 Wysyłkę organizuje sprzedawca: na poczcie z kartką z adresem i znaczkami albo etykietą kurierską za niewielką opłatą. Koszt wysyłki ustal ze sprzedawcą na czacie — cena ogłoszenia może go nie zawierać. Etykiety prosto w aplikacji — wkrótce.';
 const SIZES = ['', 'XS', 'S', 'M', 'L', 'XL', 'XXL', '36', '37', '38', '39', '40', '41', '42', '43', '44', '45', '46'];
 
 let token = localStorage.getItem('kop_token') || '';
@@ -401,6 +405,7 @@ async function viewListing(id) {
         ${actionsHtml}
         ${me && me.role === 'admin' && !mine ? '<button class="btn danger" id="adminDelBtn">Usuń (admin)</button>' : ''}
       </div>
+      ${!mine && !sold && !l.isDemo ? `<p class="testnote">${SHIPPING_NOTE_BUYER}</p>` : ''}
       ${!auction && !mine && !sold && !l.isDemo ? `<p class="testnote">${paymentsNote(payCfg)}</p>` : ''}
       <div id="detailMsg"></div>
     </div>
@@ -639,6 +644,7 @@ async function viewSell(editId) {
       <div class="previews" id="previews"></div>
       <p class="muted" id="photoInfo"></p>
       <p><button class="btn coral" type="submit" id="sellBtn" style="width:100%">${editId ? 'Zapisz zmiany' : 'Wystaw ogłoszenie'}</button></p>
+      <p class="muted">${SHIPPING_NOTE_SELLER}</p>
     </form>
   </section>`;
   const msg = (html) => { document.getElementById('sellMsg').innerHTML = html; if (html) window.scrollTo(0, 0); };
@@ -1220,7 +1226,7 @@ function viewParcel() {
     <h1>📦 Wyślij paczkę — asystent AI</h1>
     <p>Opisz, co wysyłasz między UK a Polską, a asystent podpowie, jak zapakować, na co uważać przy odprawie celnej i ile mniej więcej kosztuje wysyłka.</p>
   </section>
-  <div class="warnbox" id="parcelExampleWarn">ℹ Asystent tylko doradza. Ceny przewoźników są <strong>przykładowe</strong> — prawdziwe ceny i etykiety pojawią się po podpisaniu umowy z przewoźnikiem. Nic tu nie zamawiasz i za nic nie płacisz.</div>
+  <div class="warnbox" id="parcelExampleWarn">ℹ Asystent tylko doradza. Ceny przewoźników są <strong>przykładowe</strong> — prawdziwe ceny i etykiety pojawią się po podpisaniu umowy z przewoźnikiem. Nic tu nie zamawiasz i za nic nie płacisz. Sprzedając ubrania na KOPciuszku, na razie nadajesz paczkę sam/sama: na poczcie z kartką z adresem i znaczkami albo etykietą kurierską za niewielką opłatę, a koszt wysyłki ustalasz z kupującym. Etykiety prosto w aplikacji będą dostępne wkrótce.</div>
   <div id="realParcel"></div>
   <section class="panel wide" style="margin-left:0">
     <div id="parcelMsg"></div>
