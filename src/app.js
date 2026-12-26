@@ -50,7 +50,7 @@ const notFound = (m = 'Nie znaleziono.') => new HttpError(404, m);
 // albo licytacji przed migracją zwraca czytelny błąd 503 zamiast 500.
 function isSchemaMissingError(err) {
   const msg = String((err && err.message) || err || '');
-  return /sale_type|auction_ends_at|stripe_session_id|paid_at|payment_due_at|stripe_account_id|stripe_charges_enabled|stripe_payouts_enabled|payout_type|\bbids\b|\bparcels\b|PGRST204|PGRST205|42703|42P01|schema cache|listings_status_check|listings_sale_type_check/i.test(msg)
+  return /sale_type|auction_ends_at|stripe_session_id|paid_at|payment_due_at|stripe_account_id|stripe_charges_enabled|stripe_payouts_enabled|payout_type|deleted_at|\bbids\b|\bparcels\b|\breports\b|\bblocks\b|PGRST204|PGRST205|42703|42P01|schema cache|listings_status_check|listings_sale_type_check/i.test(msg)
     && /column|relation|table|schema|constraint|does not exist|not find|check/i.test(msg);
 }
 const paymentsSchemaUnavailable = () => new HttpError(503,
@@ -90,6 +90,16 @@ const schemaUnavailable = () => new HttpError(503,
 async function withSchemaGuard(fn) {
   try { return await fn(); } catch (err) {
     if (isSchemaMissingError(err)) throw schemaUnavailable();
+    throw err;
+  }
+}
+const moderationSchemaUnavailable = () => new HttpError(503,
+  'Zgłaszanie i blokowanie wymagają aktualizacji bazy danych. Administrator musi uruchomić migrację SQL w Supabase '
+  + '(sekcja „MIGRACJA: moderacja i usuwanie konta” w pliku db/schema.sql), a potem spróbować ponownie. '
+  + 'Ogłoszenia, czat i płatności działają bez zmian.');
+async function withModerationSchemaGuard(fn) {
+  try { return await fn(); } catch (err) {
+    if (isSchemaMissingError(err)) throw moderationSchemaUnavailable();
     throw err;
   }
 }
@@ -257,7 +267,10 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     const token = header.startsWith('Bearer ') ? header.slice(7) : null;
     const payload = verifyToken(token, jwtSecret);
     if (!payload || !payload.sub) return null;
-    return store.get('users', payload.sub);
+    const user = await store.get('users', payload.sub);
+    // Konto usunięte (zanonimizowane) — stary token przestaje działać.
+    if (!user || user.deleted_at || String(user.email || '').endsWith('@usuniete.kopciuszek.invalid')) return null;
+    return user;
   }
   async function requireUser(req) {
     const user = await currentUser(req);
@@ -285,6 +298,36 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     if (!userId) return new Set();
     const favs = await store.find('favourites', { user_id: userId });
     return new Set(favs.map((f) => f.listing_id));
+  }
+
+  // --- Blokowanie użytkowników (moderacja UGC) ---
+  // Przed migracją tabeli blocks nie ma: odczyty działają bez blokad,
+  // a same funkcje zgłaszania/blokowania zwracają czytelny 503.
+  async function blockedIdsFor(userId) {
+    if (!userId) return new Set();
+    try {
+      const rows = await store.find('blocks', { blocker_id: userId });
+      return new Set(rows.map((b) => b.blocked_id));
+    } catch (err) {
+      if (isSchemaMissingError(err)) return new Set();
+      throw err;
+    }
+  }
+  async function blockBetween(aId, bId) {
+    if (!aId || !bId || aId === bId) return false;
+    try {
+      const [ab, ba] = await Promise.all([
+        store.find('blocks', { blocker_id: aId, blocked_id: bId }),
+        store.find('blocks', { blocker_id: bId, blocked_id: aId }),
+      ]);
+      return ab.length > 0 || ba.length > 0;
+    } catch (err) {
+      if (isSchemaMissingError(err)) return false;
+      throw err;
+    }
+  }
+  async function assertNotBlocked(aId, bId, message) {
+    if (await blockBetween(aId, bId)) throw forbidden(message);
   }
 
   // --- Aukcje ---
@@ -463,11 +506,108 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     return { user: publicUser(updated) };
   });
 
+  // --- Usuwanie konta (wymóg Google Play) ---
+  // Konto jest anonimizowane, a nie kasowane wierszem, bo zamówienia muszą
+  // zostać zachowane księgowo bez danych osobowych. Ogłoszenia bez zamówień,
+  // zdjęcia, ulubione, czaty i oferty na aktywnych aukcjach znikają;
+  // ogłoszenia z zamówieniami są anonimizowane i zamykane.
+  async function deleteAccount(user) {
+    const orders = await store.all('orders');
+    const listingsWithOrders = new Set(orders.map((o) => o.listing_id));
+    const ignoreSchema = async (fn) => {
+      try { return await fn(); } catch (err) { if (!isSchemaMissingError(err)) throw err; return null; }
+    };
+    const deleteThreadCascade = async (thread) => {
+      for (const m of await store.find('messages', { thread_id: thread.id })) await store.remove('messages', m.id);
+      await store.remove('threads', thread.id);
+    };
+
+    for (const listing of await store.find('listings', { seller_id: user.id })) {
+      for (const t of await store.find('threads', { listing_id: listing.id })) await deleteThreadCascade(t);
+      for (const f of await store.find('favourites', { listing_id: listing.id })) await store.remove('favourites', f.id);
+      await ignoreSchema(async () => {
+        for (const rep of await store.find('reports', { listing_id: listing.id })) {
+          await store.update('reports', rep.id, { listing_id: null, thread_id: null });
+        }
+      });
+      if (listingsWithOrders.has(listing.id)) {
+        for (const im of await store.find('listing_images', { listing_id: listing.id })) {
+          await store.remove('listing_images', im.id);
+        }
+        await store.update('listings', listing.id, {
+          seller_id: null, seller_name: 'Konto usunięte', description: '', city: '',
+          status: listing.status === 'aktywne' ? 'zakonczone' : listing.status,
+        });
+      } else {
+        await removeListingCascade(listing);
+      }
+    }
+    // Pozostałe rozmowy (jako kupujący na cudzych ogłoszeniach).
+    for (const t of await store.all('threads')) {
+      if (t.buyer_id === user.id || t.seller_id === user.id) await deleteThreadCascade(t);
+    }
+    for (const f of await store.find('favourites', { user_id: user.id })) await store.remove('favourites', f.id);
+    await ignoreSchema(async () => {
+      for (const b of await store.find('bids', { bidder_id: user.id })) {
+        const l = await store.get('listings', b.listing_id);
+        if (!l || l.status === 'aktywne') await store.remove('bids', b.id);
+        else await store.update('bids', b.id, { bidder_name: 'Konto usunięte' });
+      }
+    });
+    // Paczki: kwoty/status zostają księgowo, adresy znikają.
+    await ignoreSchema(async () => {
+      for (const p of await store.find('parcels', { user_id: user.id })) {
+        await store.update('parcels', p.id, {
+          sender_json: '{}', recipient_json: '{}', contents_json: '{}',
+          label_url: null, error_message: null, updated_at: now(),
+        });
+      }
+    });
+    await ignoreSchema(async () => {
+      for (const rep of await store.find('reports', { reporter_id: user.id })) await store.remove('reports', rep.id);
+      for (const b of await store.find('blocks', { blocker_id: user.id })) await store.remove('blocks', b.id);
+      for (const b of await store.find('blocks', { blocked_id: user.id })) await store.remove('blocks', b.id);
+    });
+    const patch = {
+      email: `usuniete-${user.id}@usuniete.kopciuszek.invalid`,
+      username: `usuniety-${String(user.id).slice(0, 8)}`,
+      password_hash: hashPassword(crypto.randomBytes(32).toString('hex')),
+      city: '', bio: '', role: 'user',
+      stripe_account_id: null, stripe_charges_enabled: false, stripe_payouts_enabled: false,
+    };
+    try {
+      await store.update('users', user.id, { ...patch, deleted_at: now() });
+    } catch (err) {
+      if (!isSchemaMissingError(err)) throw err;
+      await store.update('users', user.id, patch); // baza przed migracją: bez deleted_at
+    }
+  }
+
+  route('DELETE', '/api/me', async (req, body) => {
+    rateLimit(req, 'deleteAccount', 5, 60 * 60 * 1000);
+    const user = await requireUser(req);
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!password || !verifyPassword(password, user.password_hash)) {
+      throw new HttpError(401, 'Hasło jest nieprawidłowe. Konto nie zostało usunięte.');
+    }
+    // Konto właściciela wymaga dodatkowego potwierdzenia nazwą użytkownika.
+    if (user.role === 'admin' && clean(body.confirmUsername, 30) !== user.username) {
+      throw forbidden('To konto właściciela. Aby je usunąć, wpisz dodatkowo dokładnie nazwę użytkownika jako potwierdzenie.');
+    }
+    await deleteAccount(user);
+    return {
+      ok: true,
+      message: 'Konto zostało usunięte. Ogłoszenia, zdjęcia, ulubione i wiadomości zniknęły, '
+        + 'a zamówienia zachowaliśmy w formie zanonimizowanej ze względów księgowych.',
+    };
+  });
+
   // --- Ogłoszenia ---
   route('GET', '/api/listings', async (req, body, params, query) => {
     const viewer = await currentUser(req);
     const state = await finalizeExpiredAuctions();
-    let listings = state.listings.filter((l) => l.status === 'aktywne');
+    const blocked = await blockedIdsFor(viewer && viewer.id);
+    let listings = state.listings.filter((l) => l.status === 'aktywne' && !blocked.has(l.seller_id));
     const saleType = query.get('saleType');
     if (SALE_TYPES.includes(saleType)) listings = listings.filter((l) => saleTypeOf(l) === saleType);
     const q = clean(query.get('q') || '', 80).toLowerCase();
@@ -523,6 +663,9 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     const listing = state.listings.find((l) => l.id === params.id) || await store.get('listings', params.id);
     if (!listing) throw notFound('Ogłoszenie nie istnieje.');
     const viewer = await currentUser(req);
+    if (viewer && listing.seller_id && (await blockedIdsFor(viewer.id)).has(listing.seller_id)) {
+      throw notFound('Ogłoszenie nie istnieje.'); // zablokowany sprzedawca: ogłoszenie ukryte
+    }
     const images = await imagesFor([listing.id]);
     const favs = await favouriteIds(viewer && viewer.id);
     const bids = isAuction(listing) ? (state.bidsByListing.get(listing.id) || []) : [];
@@ -552,6 +695,7 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
       if (!listing) throw notFound('Ogłoszenie nie istnieje.');
       if (listing.is_demo || !listing.seller_id) throw bad('To ogłoszenie przykładowe — licytacja jest niedostępna.');
       if (listing.seller_id === user.id) throw bad('Nie możesz licytować własnej aukcji.');
+      await assertNotBlocked(user.id, listing.seller_id, 'Nie możesz licytować ogłoszeń tego użytkownika (blokada).');
       if (!isAuction(listing)) throw bad('To ogłoszenie nie jest aukcją — możesz je kupić przez „Kup teraz”.');
       if (listing.status !== 'aktywne' || auctionEnded(listing)) {
         throw new HttpError(409, 'Ta aukcja jest już zakończona.');
@@ -691,7 +835,9 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     const username = decodeURIComponent(params.username);
     const seller = (await store.all('users')).find((u) => u.username.toLowerCase() === username.toLowerCase());
     const state = await finalizeExpiredAuctions();
-    const listings = state.listings
+    const viewer = await currentUser(req);
+    const sellerBlocked = !!(viewer && seller && (await blockedIdsFor(viewer.id)).has(seller.id));
+    const listings = sellerBlocked ? [] : state.listings
       .filter((l) => l.status === 'aktywne' && l.seller_name.toLowerCase() === username.toLowerCase());
     if (!seller && !listings.length) throw notFound('Sprzedawca nie istnieje.');
     const images = await imagesFor(listings.map((l) => l.id));
@@ -699,6 +845,7 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
       .filter((l) => l.status === 'sprzedane' && l.seller_name.toLowerCase() === username.toLowerCase()).length;
     return {
       seller: seller ? publicUser(seller) : { username, city: listings[0] ? listings[0].city : '', bio: '' },
+      blocked: sellerBlocked,
       soldCount: sold,
       listings: listings.map((l) => publicListing(l, images.get(l.id) || [], false, state.bidsByListing.get(l.id) || [])),
     };
@@ -734,6 +881,114 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     return { ok: true, favourite: false };
   });
 
+  // --- Zgłaszanie i blokowanie (moderacja treści użytkowników) ---
+  const REPORT_REASONS = ['oszustwo', 'nieodpowiednie_zdjecia', 'spam', 'obrazliwe_tresci', 'zakazany_towar', 'inne'];
+  const publicReport = (rep, names = {}, listingTitle = null) => ({
+    id: rep.id, targetType: rep.target_type, targetId: rep.target_id,
+    targetUserId: rep.target_user_id || null, listingId: rep.listing_id || null,
+    threadId: rep.thread_id || null, reason: rep.reason,
+    description: rep.description || '', status: rep.status,
+    createdAt: rep.created_at, resolvedAt: rep.resolved_at || null,
+    reporterName: names[rep.reporter_id] || 'Konto usunięte',
+    targetUserName: names[rep.target_user_id] || '',
+    listingTitle,
+  });
+
+  route('POST', '/api/reports', async (req, body) => {
+    rateLimit(req, 'report', 30, 60 * 60 * 1000);
+    const user = await requireUser(req);
+    const targetType = clean(body.targetType, 20);
+    const targetId = clean(body.targetId, 80);
+    const reason = clean(body.reason, 40);
+    const description = clean(body.description, 1000);
+    if (!['listing', 'user', 'thread', 'message'].includes(targetType)) {
+      throw bad('Wybierz, co zgłaszasz: ogłoszenie, użytkownika albo rozmowę.');
+    }
+    if (!REPORT_REASONS.includes(reason)) throw bad('Wybierz powód zgłoszenia.');
+    let targetUserId = null; let listingId = null; let threadId = null;
+    if (targetType === 'listing') {
+      const listing = await store.get('listings', targetId);
+      if (!listing) throw notFound('Ogłoszenie nie istnieje.');
+      targetUserId = listing.seller_id; listingId = listing.id;
+    } else if (targetType === 'user') {
+      const target = await store.get('users', targetId);
+      if (!target) throw notFound('Użytkownik nie istnieje.');
+      targetUserId = target.id;
+    } else if (targetType === 'thread') {
+      const thread = await store.get('threads', targetId);
+      if (!thread) throw notFound('Rozmowa nie istnieje.');
+      if (thread.buyer_id !== user.id && thread.seller_id !== user.id) throw forbidden('Ta rozmowa nie należy do Ciebie.');
+      targetUserId = thread.buyer_id === user.id ? thread.seller_id : thread.buyer_id;
+      listingId = thread.listing_id; threadId = thread.id;
+    } else {
+      const message = await store.get('messages', targetId);
+      if (!message) throw notFound('Wiadomość nie istnieje.');
+      const thread = await store.get('threads', message.thread_id);
+      if (!thread || (thread.buyer_id !== user.id && thread.seller_id !== user.id)) {
+        throw forbidden('Ta rozmowa nie należy do Ciebie.');
+      }
+      targetUserId = message.sender_id; listingId = thread.listing_id; threadId = thread.id;
+    }
+    if (targetUserId && targetUserId === user.id) throw bad('Nie możesz zgłosić samego/samej siebie ani własnego ogłoszenia.');
+    const report = await withModerationSchemaGuard(() => store.insert('reports', {
+      id: id(), reporter_id: user.id, target_type: targetType, target_id: targetId,
+      target_user_id: targetUserId, listing_id: listingId, thread_id: threadId,
+      reason, description, status: 'nowe', created_at: now(), resolved_at: null,
+    }));
+    return {
+      status: 201,
+      data: { ok: true, report: publicReport(report), message: 'Dziękujemy za zgłoszenie. Właściciel KOPciuszka sprawdzi je w panelu.' },
+    };
+  });
+
+  route('GET', '/api/blocks', async (req) => {
+    const user = await requireUser(req);
+    const rows = await withModerationSchemaGuard(() => store.find('blocks', { blocker_id: user.id }));
+    const blocks = [];
+    for (const b of rows) {
+      const target = await store.get('users', b.blocked_id);
+      blocks.push({
+        userId: b.blocked_id,
+        username: target && !target.deleted_at ? target.username : 'Konto usunięte',
+        createdAt: b.created_at,
+      });
+    }
+    return { blocks };
+  });
+
+  route('POST', '/api/blocks', async (req, body) => {
+    rateLimit(req, 'block', 60, 60 * 60 * 1000);
+    const user = await requireUser(req);
+    let target = null;
+    const userId = clean(body.userId, 80);
+    const username = clean(body.username, 30);
+    if (userId) target = await store.get('users', userId);
+    else if (username) {
+      target = (await store.all('users')).find((u) => u.username.toLowerCase() === username.toLowerCase()) || null;
+    }
+    if (!target || target.deleted_at) throw notFound('Użytkownik nie istnieje.');
+    if (target.id === user.id) throw bad('Nie możesz zablokować samego/samej siebie.');
+    const existing = await withModerationSchemaGuard(
+      () => store.find('blocks', { blocker_id: user.id, blocked_id: target.id }));
+    if (!existing.length) {
+      await withModerationSchemaGuard(() => store.insert('blocks', {
+        id: id(), blocker_id: user.id, blocked_id: target.id, created_at: now(),
+      }));
+    }
+    return {
+      ok: true, blocked: true, userId: target.id, username: target.username,
+      message: `Zablokowano użytkownika ${target.username}. Nie zobaczysz jego/jej ogłoszeń i nie będzie mógł/mogła do Ciebie pisać.`,
+    };
+  });
+
+  route('DELETE', '/api/blocks/:userId', async (req, body, params) => {
+    const user = await requireUser(req);
+    const rows = await withModerationSchemaGuard(
+      () => store.find('blocks', { blocker_id: user.id, blocked_id: params.userId }));
+    for (const b of rows) await store.remove('blocks', b.id);
+    return { ok: true, blocked: false };
+  });
+
   // --- Czat ---
   route('POST', '/api/threads', async (req, body) => {
     const user = await requireUser(req);
@@ -741,6 +996,7 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     if (!listing) throw notFound('Ogłoszenie nie istnieje.');
     if (!listing.seller_id) throw bad('To ogłoszenie przykładowe — czat jest niedostępny.');
     if (listing.seller_id === user.id) throw bad('To Twoje ogłoszenie.');
+    await assertNotBlocked(user.id, listing.seller_id, 'Nie możesz napisać do tego użytkownika (blokada).');
     let [thread] = await store.find('threads', { listing_id: listing.id, buyer_id: user.id });
     if (!thread) {
       thread = { id: id(), listing_id: listing.id, buyer_id: user.id, seller_id: listing.seller_id, created_at: now() };
@@ -763,23 +1019,39 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     const out = [];
     for (const t of threads) {
       const listing = await store.get('listings', t.listing_id);
+      const otherId = t.buyer_id === user.id ? t.seller_id : t.buyer_id;
+      const other = await store.get('users', otherId);
       const messages = (await store.find('messages', { thread_id: t.id }))
         .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
-      out.push({ ...t, listingTitle: listing ? listing.title : '', lastMessage: messages[messages.length - 1] || null });
+      out.push({
+        ...t, listingTitle: listing ? listing.title : '',
+        otherUser: { id: otherId, username: other && !other.deleted_at ? other.username : 'Konto usunięte' },
+        lastMessage: messages[messages.length - 1] || null,
+      });
     }
     return { threads: out };
   });
   route('GET', '/api/threads/:id/messages', async (req, body, params) => {
-    const { thread } = await threadFor(req, params.id);
+    const { user, thread } = await threadFor(req, params.id);
     const messages = (await store.find('messages', { thread_id: thread.id }))
       .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
-    return { thread, messages };
+    const otherId = thread.buyer_id === user.id ? thread.seller_id : thread.buyer_id;
+    const other = await store.get('users', otherId);
+    const listing = await store.get('listings', thread.listing_id);
+    return {
+      thread, messages,
+      listingTitle: listing ? listing.title : '',
+      otherUser: { id: otherId, username: other && !other.deleted_at ? other.username : 'Konto usunięte' },
+      blocked: await blockBetween(user.id, otherId),
+    };
   });
   route('POST', '/api/threads/:id/messages', async (req, body, params) => {
     rateLimit(req, 'message', 120, 60 * 60 * 1000);
     const { user, thread } = await threadFor(req, params.id);
     const text = clean(body.body, 2000);
     if (!text) throw bad('Wiadomość nie może być pusta.');
+    const otherId = thread.buyer_id === user.id ? thread.seller_id : thread.buyer_id;
+    await assertNotBlocked(user.id, otherId, 'Nie możesz pisać w tej rozmowie (blokada).');
     const message = { id: id(), thread_id: thread.id, sender_id: user.id, body: text, created_at: now() };
     await store.insert('messages', message);
     return { status: 201, data: { message } };
@@ -983,6 +1255,7 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     if (listing.is_demo || !listing.seller_id) throw bad('Ogłoszenia przykładowe nie są na sprzedaż.');
     if (isAuction(listing)) throw bad('To jest aukcja — zamiast „Kup teraz” złóż ofertę (licytuj).');
     if (listing.seller_id === user.id) throw bad('Nie możesz kupić własnego ogłoszenia.');
+    await assertNotBlocked(user.id, listing.seller_id, 'Nie możesz kupić ogłoszeń tego użytkownika (blokada).');
     if (listing.status !== 'aktywne') throw new HttpError(409, 'Ta rzecz jest już sprzedana.');
     const commission = Math.round(listing.price_pence * COMMISSION_RATE);
     if (!stripeClient.enabled) {
@@ -1481,7 +1754,11 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     const state = await finalizeExpiredAuctions();
     const [users, orders] = await Promise.all([store.all('users'), store.all('orders')]);
     const listings = state.listings;
+    let reportsNew = null;
+    try { reportsNew = (await store.find('reports', { status: 'nowe' })).length; }
+    catch (err) { if (!isSchemaMissingError(err)) throw err; }
     return {
+      reportsNew,
       users: users.length,
       listingsActive: listings.filter((l) => l.status === 'aktywne' && !l.is_demo).length,
       auctionsActive: listings.filter((l) => l.status === 'aktywne' && isAuction(l)).length,
@@ -1534,6 +1811,34 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
       })),
     };
   });
+  route('GET', '/api/admin/reports', async (req) => {
+    await requireAdmin(req);
+    const reports = await withModerationSchemaGuard(() => store.all('reports'));
+    const names = {};
+    for (const u of await store.all('users')) {
+      names[u.id] = u.deleted_at ? 'Konto usunięte' : u.username;
+    }
+    const sorted = [...reports].sort((a, b) =>
+      (a.status === b.status ? 0 : a.status === 'nowe' ? -1 : 1)
+      || String(b.created_at).localeCompare(String(a.created_at)));
+    const out = [];
+    for (const rep of sorted) {
+      const listing = rep.listing_id ? await store.get('listings', rep.listing_id) : null;
+      out.push(publicReport(rep, names, listing ? listing.title : null));
+    }
+    return { reports: out, newCount: out.filter((r) => r.status === 'nowe').length };
+  });
+  route('PUT', '/api/admin/reports/:id', async (req, body, params) => {
+    await requireAdmin(req);
+    const status = clean(body.status, 20);
+    if (!['nowe', 'zalatwione'].includes(status)) throw bad('Status zgłoszenia: nowe albo zalatwione.');
+    const report = await withModerationSchemaGuard(() => store.get('reports', params.id));
+    if (!report) throw notFound('Zgłoszenie nie istnieje.');
+    const updated = await withModerationSchemaGuard(() => store.update('reports', report.id, {
+      status, resolved_at: status === 'zalatwione' ? now() : null,
+    }));
+    return { ok: true, report: publicReport(updated || { ...report, status }) };
+  });
   route('DELETE', '/api/admin/listings/:id', async (req, body, params) => {
     await requireAdmin(req);
     const listing = await store.get('listings', params.id);
@@ -1569,7 +1874,10 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
       const url = new URL(req.url, 'http://localhost');
       // Strona internetowa (public/): / pokazuje aplikację, /api/* i /health bez zmian.
       if (req.method === 'GET' && url.pathname !== '/health' && !url.pathname.startsWith('/api/')) {
-        const rel = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname.slice(1));
+        // Publiczne strony wymagane przez Google Play (bez rozszerzenia).
+        const pageAliases = { '/prywatnosc': 'prywatnosc.html', '/usun-konto': 'usun-konto.html' };
+        const rel = url.pathname === '/' ? 'index.html'
+          : pageAliases[url.pathname] || decodeURIComponent(url.pathname.slice(1));
         const filePath = path.normalize(path.join(PUBLIC_DIR, rel));
         if (filePath.startsWith(PUBLIC_DIR + path.sep) && STATIC_TYPES[path.extname(filePath)]
             && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
@@ -1595,7 +1903,7 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
       matched.regex.exec(url.pathname).slice(1).forEach((v, i) => { params[matched.keys[i]] = v; });
       let body = {};
       let rawBodyText = '';
-      if (['POST', 'PUT', 'PATCH'].includes(req.method)) {
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
         const chunks = [];
         let size = 0;
         for await (const chunk of req) {

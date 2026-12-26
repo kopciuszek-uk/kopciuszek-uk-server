@@ -8,7 +8,7 @@
  */
 
 const TABLES = {
-  users: ['id','email','password_hash','username','city','bio','role','created_at','stripe_account_id','stripe_charges_enabled','stripe_payouts_enabled'],
+  users: ['id','email','password_hash','username','city','bio','role','created_at','stripe_account_id','stripe_charges_enabled','stripe_payouts_enabled','deleted_at'],
   listings: ['id','seller_id','seller_name','title','category','condition','brand','size','price_pence','city','description','delivery','status','is_demo','created_at','sale_type','auction_ends_at'],
   bids: ['id','listing_id','bidder_id','bidder_name','amount_pence','created_at'],
   listing_images: ['id','listing_id','mime_type','data_base64','position','created_at'],
@@ -17,6 +17,8 @@ const TABLES = {
   messages: ['id','thread_id','sender_id','body','created_at'],
   orders: ['id','listing_id','buyer_id','seller_id','price_pence','commission_pence','status','created_at','stripe_session_id','paid_at','payment_due_at','payout_type'],
   parcels: ['id','user_id','status','service_slug','service_name','collection_date','label_price_pence','markup_pence','total_pence','weight_kg','length_cm','width_cm','height_cm','value_pence','export_reason','sender_json','recipient_json','contents_json','stripe_session_id','paid_at','p2g_order_id','p2g_order_line_id','p2g_hash','label_url','tracking_stage','tracking_json','error_message','created_at','updated_at'],
+  reports: ['id','reporter_id','target_type','target_id','target_user_id','listing_id','thread_id','reason','description','status','created_at','resolved_at'],
+  blocks: ['id','blocker_id','blocked_id','created_at'],
 };
 
 function boolToInt(v) { return typeof v === 'boolean' ? (v ? 1 : 0) : v; }
@@ -58,6 +60,8 @@ class SqliteStore {
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_username_uq ON users(username)');
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS favourites_uq ON favourites(user_id, listing_id)');
     this.db.exec('CREATE INDEX IF NOT EXISTS bids_listing_idx ON bids(listing_id, amount_pence DESC, created_at DESC)');
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS blocks_uq ON blocks(blocker_id, blocked_id)');
+    this.db.exec('CREATE INDEX IF NOT EXISTS reports_status_idx ON reports(status, created_at DESC)');
     this.kind = 'sqlite';
   }
   async insert(table, row) {
