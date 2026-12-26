@@ -746,6 +746,10 @@ async function viewMine() {
   ${mineListings.length ? `<div class="grid">${mineListings.map(cardHtml).join('')}</div>`
     : '<p class="muted">Nie masz aktywnych ogłoszeń.</p>'}
   <section class="panel" style="margin-left:0">
+    <h2>💸 Wypłaty za sprzedaż</h2>
+    <div id="payoutsBox"><p class="muted">Sprawdzam status konta wypłat…</p></div>
+  </section>
+  <section class="panel" style="margin-left:0">
     <h2>Profil</h2><div id="profileMsg"></div>
     <form id="profileForm">
       <label>Nazwa użytkownika<input name="username" minlength="3" maxlength="30" value="${esc(me.username)}"></label>
@@ -755,6 +759,7 @@ async function viewMine() {
     </form>
   </section>`;
   bindFavs(app);
+  initPayoutsBox();
   document.getElementById('profileForm').onsubmit = async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -765,6 +770,53 @@ async function viewMine() {
       toast('Profil zapisany.');
     } catch (err) { document.getElementById('profileMsg').innerHTML = errBox(err.message); }
   };
+}
+
+/* ---------- Wypłaty Stripe Connect ---------- */
+async function initPayoutsBox() {
+  const box = document.getElementById('payoutsBox');
+  if (!box) return;
+  let st;
+  try { st = await api('/api/connect/status'); }
+  catch (err) { box.innerHTML = errBox(err.message); return; }
+  const ready = st.connected && st.chargesEnabled && st.payoutsEnabled;
+  box.innerHTML = `
+    <p class="muted">Po sprzedaży KOPciuszek pobiera prowizję ${st.commissionPercent || 10}%.
+    ${ready
+      ? 'Twoja część trafia <strong>automatycznie</strong> na Twoje konto Stripe i dalej na konto bankowe.'
+      : 'Bez podłączonego konta wypłatę przelewa Ci ręcznie właściciel KOPciuszka.'}</p>
+    ${ready
+      ? '<div class="okbox">✅ Konto wypłat Stripe aktywne — wypłaty automatyczne.</div>'
+      : st.connected
+        ? '<div class="err">⏳ Konto wypłat utworzone, ale Stripe czeka na dokończenie danych albo weryfikację. Kliknij poniżej, żeby dokończyć.</div>'
+        : ''}
+    ${ready ? '' : `<p><button class="btn coral" id="connectBtn">${st.connected ? 'Dokończ dane wypłat w Stripe' : 'Połącz konto wypłat Stripe'}</button></p>
+    <p class="muted">Stripe poprosi o dane osobowe i konto bankowe (weryfikacja tożsamości). KOPciuszek nie widzi Twojego konta bankowego.</p>`}
+    <div id="payoutsMsg"></div>`;
+  const btn = document.getElementById('connectBtn');
+  if (btn) btn.onclick = async () => {
+    btn.disabled = true; btn.textContent = 'Przekierowanie do Stripe…';
+    try {
+      const r = await api('/api/connect/onboard', { method: 'POST', body: {} });
+      location.href = r.url;
+    } catch (err) {
+      document.getElementById('payoutsMsg').innerHTML = errBox(err.message);
+      btn.disabled = false; btn.textContent = 'Połącz konto wypłat Stripe';
+    }
+  };
+}
+
+async function viewPayoutsSuccess() {
+  if (!requireLogin(location.hash)) return;
+  loading();
+  let st = null;
+  try { st = await api('/api/connect/status'); } catch { /* pokażemy ogólny komunikat */ }
+  const ready = st && st.connected && st.chargesEnabled && st.payoutsEnabled;
+  app.innerHTML = `<section class="panel center"><h1>${ready ? '✅ Wypłaty automatyczne włączone!' : '💸 Konto wypłat Stripe'}</h1>
+    <p>${ready
+      ? 'Po każdej sprzedaży Twoja część (cena minus prowizja 10%) trafi automatycznie na Twoje konto bankowe przez Stripe.'
+      : 'Stripe przyjął dane. Jeśli weryfikacja jeszcze trwa, status zaktualizuje się sam — sprawdź za chwilę w sekcji Wypłaty. Do tego czasu wypłaty robi ręcznie właściciel.'}</p>
+    <p><a class="btn" href="#/moje">Moje konto</a> <a class="btn ghost" href="#/zamowienia">Zamówienia</a></p></section>`;
 }
 
 async function viewOrders() {
@@ -784,13 +836,13 @@ async function viewOrders() {
     }[o.status] || o.status);
     app.innerHTML = `<section class="hero"><h1>Moje zamówienia</h1>
       <p>${payCfg.enabled
-        ? 'Zakupy, sprzedaże i wygrane aukcje. Płatności obsługuje Stripe; wypłatę za sprzedaż otrzymasz od właściciela KOPciuszka.'
+        ? 'Zakupy, sprzedaże i wygrane aukcje. Płatności obsługuje Stripe; przy sprzedaży z aktywnym kontem wypłat pieniądze trafiają do Ciebie automatycznie, bez konta przelewa je właściciel KOPciuszka.'
         : 'Zakupy, sprzedaże i wygrane aukcje testowe — prawdziwe płatności (Stripe) będą podpięte w kolejnym kroku.'}</p></section>
       <div id="ordersMsg"></div>` +
       (sorted.length ? `<div class="list">${sorted.map((o) => `
         <div class="rowitem"><div class="grow">
           <strong>${o.buyer_id === me.id ? 'Kupno' : 'Sprzedaż'}${o.listingTitle ? ' · ' + esc(o.listingTitle) : ''} · ${gbp(o.price_pence)}</strong>
-          <div class="sub">${timePl(o.created_at)} · status: ${esc(statusLabel(o))} · prowizja KOPciuszka ${gbp(o.commission_pence)}${o.seller_id === me.id ? ' · do wypłaty ' + gbp(o.price_pence - o.commission_pence) : ''}</div>
+          <div class="sub">${timePl(o.created_at)} · status: ${esc(statusLabel(o))} · prowizja KOPciuszka ${gbp(o.commission_pence)}${o.seller_id === me.id ? ' · do wypłaty ' + gbp(o.price_pence - o.commission_pence) + (o.payoutType === 'automatyczna' ? ' (automatycznie przez Stripe)' : ' (ręcznie od właściciela)') : ''}</div>
         </div>
         ${o.buyer_id === me.id && o.status === 'oczekuje_platnosci' && payCfg.enabled
           ? `<button class="btn small coral" data-pay="${o.id}">Zapłać kartą</button>` : ''}
@@ -1321,8 +1373,9 @@ async function viewAdmin() {
   if (me.role !== 'admin') { app.innerHTML = '<div class="panel"><div class="err">Panel właściciela jest tylko dla administratora.</div></div>'; return; }
   loading();
   try {
-    const [ov, users, listings] = await Promise.all([
+    const [ov, users, listings, adminOrders] = await Promise.all([
       api('/api/admin/overview'), api('/api/admin/users'), api('/api/listings?sort=newest'),
+      api('/api/admin/orders').catch(() => ({ orders: [] })),
     ]);
     app.innerHTML = `
     <section class="hero"><h1>Panel właściciela</h1><p>Witaj, ${esc(me.username)}. Tu widzisz wszystkich użytkowników i ogłoszenia. Płatności Stripe: ${ov.paymentsEnabled ? (ov.paymentsMode === 'live' ? 'LIVE (prawdziwe pieniądze)' : 'tryb testowy') : 'niepodpięte (zamówienia testowe)'}.</p></section>
@@ -1336,14 +1389,25 @@ async function viewAdmin() {
       <div class="stat"><b>${gbp(ov.turnoverPence)}</b>obrót (opłacone)</div>
       <div class="stat"><b>${gbp(ov.commissionPence)}</b>prowizja 10%</div>
       <div class="stat"><b>${gbp(ov.payoutDuePence || 0)}</b>do wypłaty sprzedawcom (ręcznie)</div>
+      <div class="stat"><b>${gbp(ov.payoutAutomaticPence || 0)}</b>wypłacone automatycznie (Connect)</div>
     </div>
     <div id="adminMsg"></div>
     ${ov.listingsDemo ? '<p><button class="btn ghost" id="removeDemo">Usuń ogłoszenia przykładowe</button></p>' : ''}
     <h2>Użytkownicy (${users.users.length})</h2>
     <div class="panel wide" style="margin-left:0;overflow-x:auto"><table>
-      <tr><th>Nazwa</th><th>Email</th><th>Miasto</th><th>Rola</th><th>Od</th></tr>
+      <tr><th>Nazwa</th><th>Email</th><th>Miasto</th><th>Rola</th><th>Wypłaty</th><th>Od</th></tr>
       ${users.users.map((u) => `<tr><td><a href="#/sprzedawca/${encodeURIComponent(u.username)}">${esc(u.username)}</a></td>
-        <td>${esc(u.email)}</td><td>${esc(u.city || '')}</td><td>${esc(u.role)}</td><td>${datePl(u.memberSince)}</td></tr>`).join('')}
+        <td>${esc(u.email)}</td><td>${esc(u.city || '')}</td><td>${esc(u.role)}</td>
+        <td>${u.connectReady ? '✅ automatyczne' : u.connectConnected ? '⏳ w trakcie' : 'ręczne'}</td>
+        <td>${datePl(u.memberSince)}</td></tr>`).join('')}
+    </table></div>
+    <h2>Zamówienia (${adminOrders.orders.length})</h2>
+    <div class="panel wide" style="margin-left:0;overflow-x:auto"><table>
+      <tr><th>Data</th><th>Ogłoszenie</th><th>Kupujący</th><th>Sprzedawca</th><th>Cena</th><th>Prowizja</th><th>Status</th><th>Wypłata</th></tr>
+      ${adminOrders.orders.map((o) => `<tr><td>${datePl(o.created_at)}</td>
+        <td>${esc(o.listingTitle || '')}</td><td>${esc(o.buyerName || '')}</td><td>${esc(o.sellerName || '')}</td>
+        <td>${gbp(o.price_pence)}</td><td>${gbp(o.commission_pence)}</td><td>${esc(o.status)}</td>
+        <td>${o.payoutType === 'automatyczna' ? '✅ automatyczna' : 'ręczna'}</td></tr>`).join('')}
     </table></div>
     <h2>Aktywne ogłoszenia (${listings.listings.length})</h2>
     ${listings.listings.length ? `<div class="grid">${listings.listings.map(cardHtml).join('')}</div>` : '<p class="muted">Brak ogłoszeń.</p>'}`;
@@ -1380,6 +1444,7 @@ function route() {
   if (parts[0] === 'zamowienia') return viewOrders();
   if (parts[0] === 'platnosc' && parts[1] === 'sukces') return viewPaymentSuccess(params);
   if (parts[0] === 'platnosc' && parts[1] === 'anulowana') return viewPaymentCancelled(params);
+  if (parts[0] === 'wyplaty' && parts[1] === 'sukces') return viewPayoutsSuccess();
   if (parts[0] === 'sprzedawca' && parts[1]) return viewSeller(decodeURIComponent(parts[1]));
   if (parts[0] === 'czat' && parts[1]) return viewThread(parts[1]);
   if (parts[0] === 'czat') return viewThreads();
