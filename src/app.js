@@ -807,7 +807,7 @@ function createApp({ store, env = process.env }) {
             'Content-Type': STATIC_TYPES[path.extname(filePath)],
             'X-Content-Type-Options': 'nosniff',
             'Referrer-Policy': 'no-referrer',
-            'Cache-Control': path.extname(filePath) === '.html' ? 'no-cache' : 'public, max-age=3600',
+            'Cache-Control': 'no-cache',
           });
           return res.end(fs.readFileSync(filePath));
         }
