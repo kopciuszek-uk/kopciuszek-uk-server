@@ -9,7 +9,8 @@
 
 const TABLES = {
   users: ['id','email','password_hash','username','city','bio','role','created_at'],
-  listings: ['id','seller_id','seller_name','title','category','condition','brand','size','price_pence','city','description','delivery','status','is_demo','created_at'],
+  listings: ['id','seller_id','seller_name','title','category','condition','brand','size','price_pence','city','description','delivery','status','is_demo','created_at','sale_type','auction_ends_at'],
+  bids: ['id','listing_id','bidder_id','bidder_name','amount_pence','created_at'],
   listing_images: ['id','listing_id','mime_type','data_base64','position','created_at'],
   favourites: ['id','user_id','listing_id','created_at'],
   threads: ['id','listing_id','buyer_id','seller_id','created_at'],
@@ -30,19 +31,27 @@ class SqliteStore {
     const { DatabaseSync } = require('node:sqlite');
     this.db = new DatabaseSync(path || ':memory:');
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    const colDef = (c) => {
+      if (c === 'id') return 'id TEXT PRIMARY KEY';
+      if (c === 'is_demo') return 'is_demo INTEGER NOT NULL DEFAULT 0';
+      if (c === 'sale_type') return "sale_type TEXT NOT NULL DEFAULT 'kup_teraz'";
+      if (c.endsWith('_pence')) return `${c} INTEGER NOT NULL DEFAULT 0`;
+      if (c === 'position') return 'position INTEGER NOT NULL DEFAULT 0';
+      return `${c} TEXT`;
+    };
     for (const [table, cols] of Object.entries(TABLES)) {
-      const defs = cols.map((c) => {
-        if (c === 'id') return 'id TEXT PRIMARY KEY';
-        if (c === 'is_demo') return 'is_demo INTEGER NOT NULL DEFAULT 0';
-        if (c.endsWith('_pence')) return `${c} INTEGER NOT NULL DEFAULT 0`;
-        if (c === 'position') return 'position INTEGER NOT NULL DEFAULT 0';
-        return `${c} TEXT`;
-      }).join(', ');
+      const defs = cols.map(colDef).join(', ');
       this.db.exec(`CREATE TABLE IF NOT EXISTS ${table} (${defs})`);
+      // Istniejący lokalny plik SQLite: dopisz brakujące kolumny (np. aukcyjne).
+      const existing = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name));
+      for (const c of cols) {
+        if (!existing.has(c) && c !== 'id') this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${colDef(c)}`);
+      }
     }
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_email_uq ON users(email)');
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_username_uq ON users(username)');
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS favourites_uq ON favourites(user_id, listing_id)');
+    this.db.exec('CREATE INDEX IF NOT EXISTS bids_listing_idx ON bids(listing_id, amount_pence DESC, created_at DESC)');
     this.kind = 'sqlite';
   }
   async insert(table, row) {
