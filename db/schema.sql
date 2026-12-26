@@ -88,7 +88,10 @@ create table if not exists public.orders (
   price_pence integer not null,
   commission_pence integer not null,
   status text not null default 'testowe_oplacone',
-  created_at timestamptz not null default now()
+  created_at timestamptz not null default now(),
+  stripe_session_id text,
+  paid_at timestamptz,
+  payment_due_at timestamptz
 );
 
 create index if not exists listings_status_created_idx on public.listings (status, created_at desc);
@@ -150,3 +153,19 @@ alter table public.bids enable row level security;
 grant usage on schema public to service_role;
 grant all on public.bids to service_role;
 -- ===================== KONIEC MIGRACJI: aukcje =====================
+
+-- =====================================================================
+-- MIGRACJA: płatności Stripe (dla istniejącej bazy produkcyjnej)
+-- Wklej CAŁY blok poniżej w Supabase: SQL Editor -> New query -> Run.
+-- Blok jest idempotentny — można go uruchomić ponownie bez szkody.
+-- Uruchom PRZED wklejeniem kluczy Stripe do Railway. Do czasu migracji
+-- ogłoszenia, czat, licytacje i zamówienia testowe działają jak dotąd,
+-- a próba płatności Stripe zwraca czytelny błąd 503 o migracji.
+-- =====================================================================
+alter table public.orders add column if not exists stripe_session_id text;
+alter table public.orders add column if not exists paid_at timestamptz;
+alter table public.orders add column if not exists payment_due_at timestamptz;
+
+create index if not exists orders_stripe_session_idx on public.orders (stripe_session_id);
+create index if not exists orders_status_due_idx on public.orders (status, payment_due_at);
+-- ================= KONIEC MIGRACJI: płatności Stripe =================
