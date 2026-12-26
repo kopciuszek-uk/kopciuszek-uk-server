@@ -55,6 +55,12 @@ przeniesiemy je do Supabase Storage.
 | `POST /api/listings/:id/bids` | licytuj (`amountPence` albo `amountGbp`) | tak |
 | `POST /api/parcel-assistant` | asystent paczek: kategorie, pakowanie, cło, przykładowe ceny | — |
 | `POST /api/parcel-assistant/ask` | pytania do asystenta paczek (regułowe odpowiedzi PL) | — |
+| `GET /api/parcels/config` | czy prawdziwe paczki Parcel2Go są podpięte (tryb, marża) | — |
+| `POST /api/parcels/quote` | wycena UK→PL: ceny Parcel2Go + marża (bez kluczy: `source: przykladowe`) | — |
+| `POST /api/parcels/order` | zamów paczkę: sesja Stripe za etykietę+marżę; etykieta kupowana dopiero po zapłacie | tak |
+| `POST /api/parcels/verify` | weryfikacja sesji Stripe za paczkę po powrocie + rezerwacja etykiety | tak |
+| `GET /api/parcels`, `GET /api/parcels/:id` | moje paczki, status, link etykiety PDF, śledzenie | tak (właściciel) |
+| `POST /api/parcel2go/webhook` | webhooki Parcel2Go (Booking/Tracking, podpis Standard Webhooks) | Parcel2Go |
 | `GET /api/admin/overview`, `GET /api/admin/users` | panel właściciela | admin |
 | `DELETE /api/admin/listings/:id`, `POST /api/admin/remove-demo` | moderacja | admin |
 
@@ -120,6 +126,53 @@ wymagają kont Stripe Connect dla sprzedawców (osobny etap).
    Dopiero potem podmień klucze na live.
 
 
+
+## Prawdziwe paczki UK → Polska (Parcel2Go)
+
+Kod jest gotowy, ale **wyłączony bez kluczy** — strona pokazuje wtedy
+tylko asystenta AI z cenami przykładowymi, jak dotąd. Po podpięciu
+kluczy w zakładce „Wyślij paczkę” pojawia się formularz prawdziwej
+paczki: wycena Parcel2Go (InPost, DPD, DHL, Royal Mail, Evri…),
+cena dla użytkownika = etykieta + marża KOPciuszka
+(`PARCEL2GO_MARKUP_PENCE`, domyślnie 250 = £2.50), płatność Stripe,
+a etykieta PDF kupowana z salda PrePay **dopiero po potwierdzeniu
+płatności** (webhook Stripe albo weryfikacja przy powrocie na
+`#/paczka/sukces`). Status i link etykiety widać w „Moje paczki”;
+śledzenie aktualizują webhooki Parcel2Go i odświeżenie przy otwarciu.
+Jeśli rezerwacja etykiety po zapłacie się nie uda, paczka dostaje
+status `blad_rezerwacji` — zwrot albo ponowna rezerwacja ręcznie.
+Dopłaty kurierskie za błędną wagę/wymiary obciążają konto PrePay
+właściciela, więc regulamin powinien przerzucać je na nadawcę.
+Podatki celne w Polsce zwykle płaci odbiorca (prezent osoba→osoba
+do €45 bez cła i VAT).
+
+### Kroki dla Dawida (jednorazowo)
+
+1. **Migracja bazy:** Supabase → SQL Editor → New query → wklej blok
+   „MIGRACJA: paczki Parcel2Go” z końca `db/schema.sql` → Run.
+2. **Konto Parcel2Go:** załóż bezpłatne konto na
+   https://www.parcel2go.com (self-employed wystarczy) i doładuj
+   **PrePay minimum £20** — z tego salda kupowane są etykiety.
+3. **Klient API sandbox:** https://sandbox.parcel2go.com/my-account/api-clients
+   → utwórz klienta Client Credentials (nazwa np. „KOPciuszek UK”),
+   skopiuj Client ID i Secret (sekret pokazywany raz). W ustawieniach
+   klienta ustaw **Webhook URL**:
+   `https://kopciuszek-uk-server-production.up.railway.app/api/parcel2go/webhook`
+   i skopiuj sekret podpisów (`whsec_…`), potem **Send Test**.
+4. **Railway:** usługa `kopciuszek-uk-server` → **Variables** → dodaj
+   `PARCEL2GO_CLIENT_ID`, `PARCEL2GO_CLIENT_SECRET`,
+   `PARCEL2GO_WEBHOOK_SECRET`, `PARCEL2GO_ENV=sandbox`,
+   opcjonalnie `PARCEL2GO_MARKUP_PENCE=250` (wartości wklejasz sam,
+   nigdy na czacie ani do repozytorium).
+5. **Test sandbox:** wyceń i „kup” paczkę testową (płatność Stripe
+   testowa albo mała prawdziwa — etykieta sandbox jest darmowa),
+   sprawdź etykietę PDF, status w „Moje paczki” i webhook testowy.
+6. **Live:** utwórz osobnego klienta API na
+   https://www.parcel2go.com/my-account/api-clients (klucze sandbox
+   i live są osobne), ustaw ten sam Webhook URL, podmień w Railway
+   trzy sekrety i ustaw `PARCEL2GO_ENV=live`. Upewnij się, że saldo
+   PrePay ma środki, i zrób jedną prawdziwą paczkę testową.
+
 ## Uruchomienie lokalne i testy
 
 ```bash
@@ -127,7 +180,7 @@ cd kopciuszek-uk-server
 JWT_SECRET=losowy-sekret-min-16-znakow SEED_DEMO=true \
 ADMIN_EMAIL=twoj@email ADMIN_PASSWORD=mocne-haslo npm start
 # serwer: http://localhost:3000/health
-npm test   # test end-to-end: 96 sprawdzeń, SQLite w pamięci, mock Stripe
+npm test   # test end-to-end: 115 sprawdzeń, SQLite w pamięci, mock Stripe i Parcel2Go
 ```
 
 ## Wdrożenie krok po kroku (robi Dawid, ok. 15 minut, koszt 0 zł)
