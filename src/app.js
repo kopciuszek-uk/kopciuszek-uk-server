@@ -917,11 +917,16 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
   function connectUnavailable(err) {
     if (err && err.expose) return err;
     const msg = String((err && err.message) || '');
-    if (/connect|platform|express|account.*permission|permission.*account/i.test(msg)) {
+    // Dokładny powód ze Stripe (kod + wiadomość, bez sekretów) — bez tego
+    // nie da się odróżnić braku profilu platformy od uprawnień klucza.
+    console.error('Stripe Connect onboard błąd:', (err && err.code) || '', msg);
+    const detail = msg ? ` Powód Stripe: ${msg.replace(/^Stripe:\s*/, '')}` : '';
+    if (/connect|platform|express|account.*permission|permission.*account|liabilit|responsibilit/i.test(msg)) {
       return new HttpError(503,
-        'Automatyczne wypłaty nie są jeszcze włączone. Właściciel musi włączyć Stripe Connect '
-        + 'w panelu Stripe (Settings → Connect) i upewnić się, że klucz API ma uprawnienia do kont Connect. '
-        + 'Sprzedaż działa bez zmian, wypłaty są na razie ręczne.');
+        'Automatyczne wypłaty nie są jeszcze włączone. Właściciel musi dokończyć konfigurację Stripe Connect '
+        + '(Settings → Connect → Platform profile: kwestionariusz i odpowiedzialność za straty) '
+        + 'i upewnić się, że klucz API ma uprawnienia do kont Connect. '
+        + 'Sprzedaż działa bez zmian, wypłaty są na razie ręczne.' + detail);
     }
     return err;
   }

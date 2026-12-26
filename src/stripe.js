@@ -43,7 +43,7 @@ function formEncode(obj, prefix = '', out = []) {
 }
 
 class StripeError extends Error {
-  constructor(message, status) { super(message); this.status = status; }
+  constructor(message, status, code) { super(message); this.status = status; this.code = code || null; }
 }
 
 function createStripeClient(env = process.env, fetchImpl = globalThis.fetch) {
@@ -76,7 +76,8 @@ function createStripeClient(env = process.env, fetchImpl = globalThis.fetch) {
     if (!res.ok) {
       const msg = data && data.error && data.error.message
         ? `Stripe: ${data.error.message}` : 'Stripe odrzucił zapytanie.';
-      throw new StripeError(msg, res.status >= 500 ? 502 : 400);
+      const code = data && data.error ? (data.error.code || data.error.type || null) : null;
+      throw new StripeError(msg, res.status >= 500 ? 502 : 400, code);
     }
     return data;
   }
