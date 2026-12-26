@@ -910,6 +910,183 @@ async function main() {
       }
     }
 
+    // --- Moderacja: zgłaszanie, blokowanie, usuwanie konta (Google Play) ---
+    r = await call('POST', '/api/auth/register', { body: { email: 'zosia@example.com', password: 'haslo-zosi-123', username: 'ZosiaPL', city: 'Londyn' } });
+    const zosia = r.data.token; const zosiaId = r.data.user.id;
+    r = await call('POST', '/api/auth/register', { body: { email: 'tomek@example.com', password: 'haslo-tomka-123', username: 'TomekUK', city: 'Leeds' } });
+    const tomek = r.data.token;
+    r = await call('POST', '/api/listings', {
+      token: zosia,
+      body: { title: 'Kurtka Zosi', category: 'damskie', condition: 'dobry', pricePence: 3000, city: 'Londyn', delivery: 'oba' },
+    });
+    const zosiaListingId = r.data.listing.id;
+    ok('moderacja: ogłoszenie Zosi wystawione', r.status === 201);
+
+    r = await call('POST', '/api/reports', { token: tomek, body: { targetType: 'listing', targetId: zosiaListingId, reason: 'spam', description: 'Test zgłoszenia' } });
+    ok('zgłoszenie ogłoszenia przyjęte (201)', r.status === 201 && r.data.report.status === 'nowe');
+    const reportId = r.data.report.id;
+    r = await call('POST', '/api/reports', { token: zosia, body: { targetType: 'listing', targetId: zosiaListingId, reason: 'spam' } });
+    ok('zgłoszenie własnego ogłoszenia odrzucone', r.status === 400);
+    r = await call('POST', '/api/reports', { token: tomek, body: { targetType: 'listing', targetId: zosiaListingId, reason: 'nie-ma-takiego' } });
+    ok('zgłoszenie ze złym powodem odrzucone', r.status === 400);
+    r = await call('POST', '/api/reports', { body: { targetType: 'listing', targetId: zosiaListingId, reason: 'spam' } });
+    ok('zgłoszenie bez logowania odrzucone (401)', r.status === 401);
+
+    r = await call('GET', '/api/admin/reports', { token: tomek });
+    ok('zgłoszenia w panelu tylko dla admina (403)', r.status === 403);
+    r = await call('GET', '/api/admin/reports', { token: admin });
+    const adminReport = r.data.reports.find((x) => x.id === reportId);
+    ok('zgłoszenie widoczne w Panelu właściciela',
+      r.status === 200 && !!adminReport && adminReport.reporterName === 'TomekUK'
+      && adminReport.targetUserName === 'ZosiaPL' && adminReport.listingTitle === 'Kurtka Zosi'
+      && r.data.newCount >= 1);
+    r = await call('GET', '/api/admin/overview', { token: admin });
+    ok('panel: licznik nowych zgłoszeń', r.data.reportsNew >= 1);
+    r = await call('PUT', `/api/admin/reports/${reportId}`, { token: admin, body: { status: 'zalatwione' } });
+    ok('admin oznacza zgłoszenie jako załatwione', r.status === 200 && r.data.report.status === 'zalatwione');
+
+    // Blokowanie: ogłoszenia ukryte, czat i zakup zablokowane w obie strony
+    r = await call('POST', '/api/blocks', { token: tomek, body: { userId: zosiaId } });
+    ok('Tomek blokuje Zosię', r.status === 200 && r.data.blocked === true);
+    r = await call('GET', '/api/blocks', { token: tomek });
+    ok('lista zablokowanych zawiera Zosię', r.data.blocks.some((b) => b.userId === zosiaId && b.username === 'ZosiaPL'));
+    r = await call('GET', '/api/listings', { token: tomek });
+    ok('ogłoszenia zablokowanej Zosi ukryte dla Tomka', !r.data.listings.some((l) => l.id === zosiaListingId));
+    r = await call('GET', '/api/listings', { token: zosia });
+    ok('Zosia nadal widzi własne ogłoszenie', r.data.listings.some((l) => l.id === zosiaListingId));
+    r = await call('GET', `/api/listings/${zosiaListingId}`, { token: tomek });
+    ok('szczegóły ogłoszenia zablokowanej ukryte (404)', r.status === 404);
+    r = await call('POST', '/api/threads', { token: tomek, body: { listingId: zosiaListingId } });
+    ok('czat do zablokowanej odrzucony (403)', r.status === 403);
+    r = await call('POST', '/api/orders', { token: tomek, body: { listingId: zosiaListingId } });
+    ok('zakup od zablokowanej odrzucony (403)', r.status === 403);
+    r = await call('POST', '/api/listings', {
+      token: tomek,
+      body: { title: 'Bluza Tomka', category: 'meskie', condition: 'dobry', pricePence: 1500, city: 'Leeds', delivery: 'oba' },
+    });
+    const tomekListingId = r.data.listing.id;
+    r = await call('POST', '/api/threads', { token: zosia, body: { listingId: tomekListingId } });
+    ok('zablokowana Zosia nie może pisać do blokującego (403)', r.status === 403);
+    r = await call('DELETE', `/api/blocks/${zosiaId}`, { token: tomek });
+    ok('Tomek odblokowuje Zosię', r.status === 200 && r.data.blocked === false);
+    r = await call('GET', '/api/listings', { token: tomek });
+    ok('po odblokowaniu ogłoszenie Zosi znów widoczne', r.data.listings.some((l) => l.id === zosiaListingId));
+
+    // Zgłoszenie rozmowy z czatu
+    r = await call('POST', '/api/threads', { token: tomek, body: { listingId: zosiaListingId } });
+    const modThreadId = r.data.thread.id;
+    r = await call('POST', `/api/threads/${modThreadId}/messages`, { token: tomek, body: { body: 'Wiadomość testowa' } });
+    ok('wiadomość po odblokowaniu działa', r.status === 201);
+    r = await call('GET', `/api/threads/${modThreadId}/messages`, { token: zosia });
+    ok('czat pokazuje rozmówcę (otherUser)', r.data.otherUser.username === 'TomekUK' && r.data.blocked === false);
+    r = await call('POST', '/api/reports', { token: zosia, body: { targetType: 'thread', targetId: modThreadId, reason: 'obrazliwe_tresci' } });
+    ok('zgłoszenie rozmowy z czatu przyjęte', r.status === 201 && r.data.report.targetUserId !== zosiaId);
+
+    // Usuwanie konta
+    r = await call('POST', '/api/auth/register', { body: { email: 'usun@example.com', password: 'haslo-usun-123', username: 'UsunMnie', city: 'York' } });
+    const usun = r.data.token; const usunId = r.data.user.id;
+    r = await call('POST', '/api/listings', {
+      token: usun,
+      body: { title: 'Sprzedana rzecz UsunMnie', category: 'akcesoria', condition: 'dobry', pricePence: 1000, city: 'York', delivery: 'oba', images: [{ mimeType: 'image/png', dataBase64: png1x1 }] },
+    });
+    const soldListingId = r.data.listing.id;
+    r = await call('POST', '/api/orders', { token: tomek, body: { listingId: soldListingId } });
+    ok('zakup przed usunięciem konta (zamówienie do zachowania)', r.status === 201);
+    const keptOrderId = r.data.order.id;
+    r = await call('POST', '/api/listings', {
+      token: usun,
+      body: { title: 'Aktywna rzecz UsunMnie', category: 'akcesoria', condition: 'dobry', pricePence: 1200, city: 'York', delivery: 'oba' },
+    });
+    const activeListingId = r.data.listing.id;
+    await call('POST', `/api/favourites/${zosiaListingId}`, { token: usun });
+    r = await call('POST', '/api/threads', { token: usun, body: { listingId: zosiaListingId } });
+    const usunThreadId = r.data.thread.id;
+    await call('POST', `/api/threads/${usunThreadId}/messages`, { token: usun, body: { body: 'Cześć, wiadomość do usunięcia' } });
+
+    r = await call('DELETE', '/api/me', { token: usun, body: { password: 'zle-haslo' } });
+    ok('usunięcie konta ze złym hasłem odrzucone (401)', r.status === 401);
+    r = await call('DELETE', '/api/me', { token: admin, body: { password: 'admin-haslo-123' } });
+    ok('konto właściciela wymaga dodatkowego potwierdzenia (403)', r.status === 403);
+    r = await call('DELETE', '/api/me', { token: usun, body: { password: 'haslo-usun-123' } });
+    ok('usunięcie konta działa', r.status === 200 && r.data.ok === true);
+    r = await call('POST', '/api/auth/login', { body: { email: 'usun@example.com', password: 'haslo-usun-123' } });
+    ok('logowanie po usunięciu konta zablokowane (401)', r.status === 401);
+    r = await call('GET', '/api/me', { token: usun });
+    ok('stary token usuniętego konta nie działa (401)', r.status === 401);
+    r = await call('GET', '/api/listings');
+    ok('aktywne ogłoszenie usuniętego konta zniknęło', !r.data.listings.some((l) => l.id === activeListingId));
+    r = await call('GET', `/api/listings/${soldListingId}`);
+    ok('sprzedane ogłoszenie zanonimizowane, zdjęcia usunięte',
+      r.status === 200 && r.data.listing.sellerName === 'Konto usunięte'
+      && r.data.listing.sellerId === null && r.data.listing.images.length === 0);
+    r = await call('GET', '/api/orders', { token: tomek });
+    ok('zamówienie zachowane po usunięciu konta sprzedawcy',
+      r.data.orders.some((o) => o.id === keptOrderId && o.price_pence === 1000));
+    const deletedRow = await store.get('users', usunId);
+    ok('konto zanonimizowane w bazie (email/nazwa/deleted_at)',
+      deletedRow.email.endsWith('@usuniete.kopciuszek.invalid')
+      && deletedRow.username.startsWith('usuniety-') && !!deletedRow.deleted_at && deletedRow.city === '');
+    ok('czat usuniętego konta zniknął', (await store.find('threads', { id: usunThreadId })).length === 0);
+    ok('ulubione usuniętego konta zniknęły', (await store.find('favourites', { user_id: usunId })).length === 0);
+
+    // Publiczne strony Google Play
+    let pageRes = await fetch(`${base}/prywatnosc`);
+    let pageText = await pageRes.text();
+    ok('strona /prywatnosc działa i opisuje usuwanie konta',
+      pageRes.status === 200 && pageText.includes('Polityka prywatności') && pageText.includes('Usuń konto'));
+    pageRes = await fetch(`${base}/usun-konto`);
+    pageText = await pageRes.text();
+    ok('strona /usun-konto działa z instrukcją i kontaktem',
+      pageRes.status === 200 && pageText.includes('Usuwanie konta') && pageText.includes('szafiro.ds@gmail.com'));
+
+    // Brak migracji moderacji: 503 tylko dla zgłaszania/blokowania
+    {
+      const brokenMod = new SqliteStore(':memory:');
+      const origFind = brokenMod.find.bind(brokenMod);
+      const origInsert = brokenMod.insert.bind(brokenMod);
+      const schemaErr = (table) => new Error(`relation "public.${table}" does not exist (table)`);
+      brokenMod.find = async (table, filters) => {
+        if (table === 'reports' || table === 'blocks') throw schemaErr(table);
+        return origFind(table, filters);
+      };
+      brokenMod.insert = async (table, row) => {
+        if (table === 'reports' || table === 'blocks') throw schemaErr(table);
+        return origInsert(table, row);
+      };
+      const server7 = createApp({ store: brokenMod, env });
+      await new Promise((res7) => server7.listen(0, res7));
+      try {
+        const base7 = `http://127.0.0.1:${server7.address().port}`;
+        const reg7 = async (email, username) => {
+          const res = await fetch(`${base7}/api/auth/register`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, password: 'haslo-test-123', username, city: 'Londyn' }),
+          });
+          return res.json();
+        };
+        const u1 = await reg7('mod1@example.com', 'ModJeden');
+        const u2 = await reg7('mod2@example.com', 'ModDwa');
+        let res7 = await fetch(`${base7}/api/reports`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${u1.token}` },
+          body: JSON.stringify({ targetType: 'user', targetId: u2.user.id, reason: 'spam' }),
+        });
+        let data7 = await res7.json();
+        ok('brak migracji moderacji: zgłoszenie zwraca 503 o migracji SQL',
+          res7.status === 503 && /MIGRACJA: moderacja/.test(data7.error || ''));
+        res7 = await fetch(`${base7}/api/blocks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${u1.token}` },
+          body: JSON.stringify({ userId: u2.user.id }),
+        });
+        ok('brak migracji moderacji: blokowanie zwraca 503', res7.status === 503);
+        res7 = await fetch(`${base7}/api/listings`, { headers: { Authorization: `Bearer ${u1.token}` } });
+        ok('brak migracji moderacji: ogłoszenia działają bez zmian', res7.status === 200);
+      } finally {
+        server7.close();
+      }
+    }
+
     console.log(`\nWszystkie testy przeszły: ${passed}/${passed}`);
   } finally {
     server.close();
