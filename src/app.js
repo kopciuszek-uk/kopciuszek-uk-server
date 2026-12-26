@@ -210,7 +210,11 @@ function validateImages(images) {
 }
 
 async function seedDemo(store) {
-  const existing = await store.find('listings', { is_demo: true });
+  // Tylko pierwszy start na pustej bazie: jeśli istnieją jakiekolwiek
+  // ogłoszenia (prawdziwe albo przykładowe), nie seedujemy ponownie.
+  // Dzięki temu po usunięciu przykładowych przez właściciela nie wracają
+  // przy restarcie serwera, nawet przy SEED_DEMO=true.
+  const existing = await store.all('listings');
   if (existing.length) return 0;
   const demo = [
     ['Sukienka w kwiaty na lato', 'damskie', 'bardzo_dobry', 'Reserved', 'M', 1200, 'Londyn', 'Ania z Londynu'],
