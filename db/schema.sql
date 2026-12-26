@@ -17,7 +17,8 @@ create table if not exists public.users (
   created_at timestamptz not null default now(),
   stripe_account_id text,
   stripe_charges_enabled boolean not null default false,
-  stripe_payouts_enabled boolean not null default false
+  stripe_payouts_enabled boolean not null default false,
+  deleted_at timestamptz
 );
 
 create table if not exists public.listings (
@@ -243,3 +244,48 @@ end $$;
 create unique index if not exists users_stripe_account_idx
   on public.users (stripe_account_id) where stripe_account_id is not null;
 -- ================= KONIEC MIGRACJI: Stripe Connect =================
+
+-- =====================================================================
+-- MIGRACJA: moderacja i usuwanie konta (Google Play) — istniejąca baza
+-- Wklej CAŁY blok poniżej w Supabase: SQL Editor -> New query -> Run.
+-- Blok jest idempotentny — można go uruchomić ponownie bez szkody.
+-- Do czasu migracji ogłoszenia, czat i płatności działają jak dotąd,
+-- a zgłaszanie/blokowanie zwraca czytelny błąd 503 o migracji.
+-- =====================================================================
+alter table public.users add column if not exists deleted_at timestamptz;
+
+create table if not exists public.reports (
+  id uuid primary key,
+  reporter_id uuid references public.users(id) on delete set null,
+  target_type text not null check (target_type in ('listing','user','thread','message')),
+  target_id uuid not null,
+  target_user_id uuid references public.users(id) on delete set null,
+  listing_id uuid references public.listings(id) on delete set null,
+  thread_id uuid references public.threads(id) on delete set null,
+  reason text not null check (reason in ('oszustwo','nieodpowiednie_zdjecia','spam','obrazliwe_tresci','zakazany_towar','inne')),
+  description text not null default '',
+  status text not null default 'nowe' check (status in ('nowe','zalatwione')),
+  created_at timestamptz not null default now(),
+  resolved_at timestamptz
+);
+
+create table if not exists public.blocks (
+  id uuid primary key,
+  blocker_id uuid not null references public.users(id) on delete cascade,
+  blocked_id uuid not null references public.users(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  unique (blocker_id, blocked_id),
+  check (blocker_id <> blocked_id)
+);
+
+create index if not exists reports_status_created_idx on public.reports (status, created_at desc);
+create index if not exists reports_target_user_idx on public.reports (target_user_id);
+create index if not exists blocks_blocker_idx on public.blocks (blocker_id);
+create index if not exists blocks_blocked_idx on public.blocks (blocked_id);
+
+alter table public.reports enable row level security;
+alter table public.blocks enable row level security;
+grant usage on schema public to service_role;
+grant all on public.reports to service_role;
+grant all on public.blocks to service_role;
+-- ============ KONIEC MIGRACJI: moderacja i usuwanie konta ============
