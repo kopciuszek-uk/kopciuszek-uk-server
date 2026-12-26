@@ -112,6 +112,12 @@ function requireLogin(next) {
 }
 
 /* ---------- Nawigacja ---------- */
+function doLogout() {
+  setAuth('', null);
+  toast('Wylogowano. Do zobaczenia!');
+  location.hash = '#/';
+  route();
+}
 function renderNav() {
   const hash = location.hash || '#/';
   const on = (p) => (hash.startsWith(p) ? ' class="on"' : '');
@@ -130,7 +136,7 @@ function renderNav() {
   }
   document.getElementById('topnav').innerHTML = top.join('');
   const lo = document.getElementById('logoutBtn');
-  if (lo) lo.onclick = () => { setAuth('', null); toast('Wylogowano. Do zobaczenia!'); location.hash = '#/'; route(); };
+  if (lo) lo.onclick = doLogout;
 
   document.getElementById('bottomnav').innerHTML = [
     `<a href="#/"${hash === '#/' || hash === '' ? ' class="on"' : ''}><span>⌂</span>Start</a>`,
@@ -820,6 +826,7 @@ async function viewMine() {
     <a class="btn ghost" href="#/czat">Czat</a>
     <a class="btn ghost" href="#/zamowienia">Zamówienia (${orders.length})</a>
     ${me.role === 'admin' ? '<a class="btn ghost" href="#/panel">Panel właściciela</a>' : ''}
+    <button class="btn ghost" id="logoutBtnMine" type="button">Wyloguj</button>
   </div>
   <h2>Moje aktywne ogłoszenia (${mineListings.length})</h2>
   ${mineListings.length ? `<div class="grid">${mineListings.map(cardHtml).join('')}</div>`
@@ -859,6 +866,7 @@ async function viewMine() {
     </form>
   </section>`;
   bindFavs(app);
+  document.getElementById('logoutBtnMine').onclick = doLogout;
   initPayoutsBox();
   document.getElementById('profileForm').onsubmit = async (e) => {
     e.preventDefault();
