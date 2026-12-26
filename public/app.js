@@ -624,7 +624,7 @@ async function viewSell(editId) {
         <label>Czas trwania aukcji<select name="auctionDurationDays" id="durationSelect">
           ${[1, 3, 5, 7].map((d) => `<option value="${d}" ${initialDuration === d ? 'selected' : ''}>${d} ${d === 1 ? 'dzień' : 'dni'}</option>`).join('')}
         </select></label>
-        <p class="muted auction-note">Wygrywa najwyższa oferta złożona przed końcem aukcji. Płatność za wygraną aukcję jest na razie testowa (bez prawdziwych pieniędzy).${editId && initialSaleType === 'aukcja' ? ' Zmiana czasu trwania ustawi koniec aukcji od nowa — przy złożonych ofertach serwer odrzuci zmianę ceny, typu i czasu.' : ''}</p>
+        <p class="muted auction-note">Wygrywa najwyższa oferta złożona przed końcem aukcji. ${payCfg.enabled ? 'Zwycięzca płaci kartą przez Stripe w ciągu 48 godzin.' : 'Płatność za wygraną aukcję jest na razie testowa (bez prawdziwych pieniędzy).'}${editId && initialSaleType === 'aukcja' ? ' Zmiana czasu trwania ustawi koniec aukcji od nowa — przy złożonych ofertach serwer odrzuci zmianę ceny, typu i czasu.' : ''}</p>
       </div>
       <label><span id="priceLabel">${initialSaleType === 'aukcja' ? 'Cena wywoławcza (£) *' : 'Cena (£) *'}</span><input name="price" type="number" required min="0.5" max="1000" step="0.01"
         value="${v.pricePence ? (v.pricePence / 100).toFixed(2) : ''}" placeholder="np. 28"></label>
