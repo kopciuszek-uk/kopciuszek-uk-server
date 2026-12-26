@@ -1,0 +1,673 @@
+'use strict';
+/* KOPciuszek UK — frontend połączony z API serwera (ten sam adres co strona).
+   Token JWT w localStorage. Płatności testowe — bez prawdziwych pieniędzy. */
+const API = new URLSearchParams(location.search).get('api')
+  || (location.protocol.startsWith('http') ? '' : 'https://kopciuszek-uk-server-production.up.railway.app');
+const app = document.getElementById('app');
+const CATEGORIES = { damskie: 'Damskie', meskie: 'Męskie', dzieciece: 'Dziecięce', buty: 'Buty', akcesoria: 'Akcesoria' };
+const CONDITIONS = { nowy_z_metka: 'Nowy z metką', nowy_bez_metki: 'Nowy bez metki', bardzo_dobry: 'Bardzo dobry', dobry: 'Dobry', dostateczny: 'Dostateczny' };
+const DELIVERY = { wysylka: 'Wysyłka', odbior: 'Odbiór osobisty', oba: 'Wysyłka lub odbiór' };
+const SIZES = ['', 'XS', 'S', 'M', 'L', 'XL', 'XXL', '36', '37', '38', '39', '40', '41', '42', '43', '44', '45', '46'];
+
+let token = localStorage.getItem('kop_token') || '';
+let me = null;
+try { me = JSON.parse(localStorage.getItem('kop_user') || 'null'); } catch { me = null; }
+let chatTimer = null;
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const gbp = (pence) => '£' + (Number(pence || 0) / 100).toFixed(2).replace('.', ',');
+const imgSrc = (im) => im ? `data:${im.mimeType};base64,${im.dataBase64}` : '';
+const datePl = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleDateString('pl-PL', { day: 'numeric', month: 'short', year: 'numeric' }); };
+const timePl = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleString('pl-PL', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }); };
+
+function toast(text) {
+  const t = document.getElementById('toast');
+  t.textContent = text; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 3400);
+}
+
+async function api(path, opts = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = 'Bearer ' + token;
+  let res;
+  try {
+    res = await fetch(API + path, { method: opts.method || 'GET', headers, body: opts.body ? JSON.stringify(opts.body) : undefined });
+  } catch {
+    throw new Error('Brak połączenia z serwerem. Sprawdź internet i spróbuj ponownie.');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401 && token && !path.startsWith('/api/auth/')) { setAuth('', null); }
+    throw new Error(data.error || 'Coś poszło nie tak. Spróbuj ponownie.');
+  }
+  return data;
+}
+function setAuth(newToken, user) {
+  token = newToken || ''; me = user || null;
+  if (token) { localStorage.setItem('kop_token', token); localStorage.setItem('kop_user', JSON.stringify(me)); }
+  else { localStorage.removeItem('kop_token'); localStorage.removeItem('kop_user'); }
+  renderNav();
+}
+function requireLogin(next) {
+  if (me) return true;
+  toast('Zaloguj się albo załóż konto, żeby kontynuować.');
+  location.hash = '#/konto' + (next ? '?next=' + encodeURIComponent(next) : '');
+  return false;
+}
+
+/* ---------- Nawigacja ---------- */
+function renderNav() {
+  const hash = location.hash || '#/';
+  const on = (p) => (hash.startsWith(p) ? ' class="on"' : '');
+  const top = [
+    `<a href="#/"${on('#/')}>Ogłoszenia</a>`,
+    `<a href="#/wystaw">＋ Wystaw</a>`,
+  ];
+  if (me) {
+    top.push(`<a href="#/ulubione">♥ Ulubione</a>`, `<a href="#/czat">Czat</a>`,
+      `<a href="#/moje">Moje konto (${esc(me.username)})</a>`,
+      me.role === 'admin' ? `<a href="#/panel">Panel właściciela</a>` : '',
+      `<button id="logoutBtn" type="button">Wyloguj</button>`);
+  } else {
+    top.push(`<a href="#/konto">Zaloguj / Załóż konto</a>`);
+  }
+  document.getElementById('topnav').innerHTML = top.join('');
+  const lo = document.getElementById('logoutBtn');
+  if (lo) lo.onclick = () => { setAuth('', null); toast('Wylogowano. Do zobaczenia!'); location.hash = '#/'; route(); };
+
+  document.getElementById('bottomnav').innerHTML = [
+    `<a href="#/"${hash === '#/' || hash === '' ? ' class="on"' : ''}><span>⌂</span>Start</a>`,
+    `<a href="#/ulubione"${on('#/ulubione')}><span>♥</span>Ulubione</a>`,
+    `<a href="#/wystaw"${on('#/wystaw')}><span>＋</span>Wystaw</a>`,
+    `<a href="#/czat"${on('#/czat')}><span>✉</span>Czat</a>`,
+    `<a href="#/${me ? 'moje' : 'konto'}"${on(me ? '#/moje' : '#/konto')}><span>◉</span>${me ? esc(me.username) : 'Konto'}</a>`,
+  ].join('');
+}
+
+/* ---------- Karty ogłoszeń ---------- */
+function cardHtml(l) {
+  const ph = l.images && l.images[0]
+    ? `<img src="${imgSrc(l.images[0])}" alt="${esc(l.title)}" loading="lazy">` : '👕';
+  return `<article class="card">
+    <div class="ph">${ph}
+      <button class="favbtn ${l.favourite ? 'on' : ''}" data-fav="${l.id}" aria-label="Ulubione" title="Dodaj do ulubionych">${l.favourite ? '♥' : '♡'}</button>
+    </div>
+    <div class="body">
+      <a class="title" href="#/ogloszenie/${l.id}">${esc(l.title)}</a>
+      <span class="price">${gbp(l.pricePence)}</span>
+      <span class="meta">${[l.brand, l.size ? 'rozmiar ' + l.size : '', l.city].filter(Boolean).map(esc).join(' · ')}</span>
+      <span class="meta">${esc(CATEGORIES[l.category] || l.category)} · ${esc(CONDITIONS[l.condition] || '')}</span>
+      ${l.isDemo ? '<span><span class="badge">przykład</span></span>' : ''}
+      ${l.status === 'sprzedane' ? '<span><span class="badge sold">sprzedane</span></span>' : ''}
+    </div></article>`;
+}
+function bindFavs(root) {
+  root.querySelectorAll('[data-fav]').forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.preventDefault();
+      if (!requireLogin(location.hash)) return;
+      const id = btn.dataset.fav;
+      const isOn = btn.classList.contains('on');
+      try {
+        await api('/api/favourites/' + id, { method: isOn ? 'DELETE' : 'POST' });
+        btn.classList.toggle('on', !isOn);
+        btn.textContent = !isOn ? '♥' : '♡';
+        toast(!isOn ? 'Dodano do ulubionych ♥' : 'Usunięto z ulubionych.');
+        if (location.hash.startsWith('#/ulubione')) route();
+      } catch (err) { toast(err.message); }
+    };
+  });
+}
+const errBox = (msg) => msg ? `<div class="err">${esc(msg)}</div>` : '';
+const loading = () => { app.innerHTML = '<p class="muted center pad">Ładowanie…</p>'; };
+
+/* ---------- Strona główna ---------- */
+async function viewHome(params) {
+  const f = {
+    q: params.get('q') || '', category: params.get('category') || '', size: params.get('size') || '',
+    city: params.get('city') || '', min: params.get('min') || '', max: params.get('max') || '',
+    sort: params.get('sort') || 'newest',
+  };
+  app.innerHTML = `
+    <section class="hero">
+      <h1>Polskie ciuchy w UK.<br><span class="accent">Znajdź swój ciuszek.</span></h1>
+      <p>Kupuj i sprzedawaj własne ubrania, buty i akcesoria — po polsku, bez prowizji na start dla kupujących.</p>
+    </section>
+    <form class="filters" id="filters">
+      <input class="search" name="q" placeholder="Szukaj: sukienka, Nike, bluza…" value="${esc(f.q)}">
+      <select name="category"><option value="">Wszystkie kategorie</option>
+        ${Object.entries(CATEGORIES).map(([v, t]) => `<option value="${v}" ${f.category === v ? 'selected' : ''}>${t}</option>`).join('')}</select>
+      <select name="size"><option value="">Rozmiar</option>
+        ${SIZES.filter(Boolean).map((s) => `<option ${f.size === s ? 'selected' : ''}>${s}</option>`).join('')}</select>
+      <input name="city" placeholder="Miasto" value="${esc(f.city)}">
+      <div class="row2">
+        <input name="min" type="number" min="0" step="1" placeholder="Cena od (£)" value="${esc(f.min)}">
+        <input name="max" type="number" min="0" step="1" placeholder="Cena do (£)" value="${esc(f.max)}">
+        <select name="sort">
+          <option value="newest" ${f.sort === 'newest' ? 'selected' : ''}>Najnowsze</option>
+          <option value="priceAsc" ${f.sort === 'priceAsc' ? 'selected' : ''}>Cena: od najniższej</option>
+          <option value="priceDesc" ${f.sort === 'priceDesc' ? 'selected' : ''}>Cena: od najwyższej</option>
+        </select>
+        <button class="btn" type="submit">Szukaj</button>
+      </div>
+    </form>
+    <div id="results"><p class="muted center pad">Ładowanie ogłoszeń…</p></div>`;
+  document.getElementById('filters').onsubmit = (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const p = new URLSearchParams();
+    for (const [k, v] of fd.entries()) if (String(v).trim()) p.set(k, String(v).trim());
+    location.hash = '#/?' + p.toString();
+  };
+  const qs = new URLSearchParams();
+  if (f.q) qs.set('q', f.q);
+  if (f.category) qs.set('category', f.category);
+  if (f.size) qs.set('size', f.size);
+  if (f.city) qs.set('city', f.city);
+  if (f.min) qs.set('minPricePence', Math.round(Number(f.min) * 100));
+  if (f.max) qs.set('maxPricePence', Math.round(Number(f.max) * 100));
+  qs.set('sort', f.sort);
+  try {
+    const data = await api('/api/listings?' + qs.toString());
+    const box = document.getElementById('results');
+    if (!data.listings.length) {
+      box.innerHTML = `<div class="panel center"><h2>Brak ogłoszeń</h2>
+        <p class="muted">Nic tu jeszcze nie ma dla tych filtrów. Bądź pierwszą osobą i wystaw coś swojego!</p>
+        <p><a class="btn" href="#/wystaw">＋ Wystaw ogłoszenie</a></p></div>`;
+      return;
+    }
+    box.innerHTML = `<p class="muted">Ogłoszeń: ${data.total}</p><div class="grid">${data.listings.map(cardHtml).join('')}</div>`;
+    bindFavs(box);
+  } catch (err) {
+    document.getElementById('results').innerHTML = errBox(err.message);
+  }
+}
+
+/* ---------- Szczegóły ogłoszenia ---------- */
+async function viewListing(id) {
+  loading();
+  let l;
+  try { l = (await api('/api/listings/' + encodeURIComponent(id))).listing; }
+  catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}<p><a href="#/">← Wróć do ogłoszeń</a></p></div>`; return; }
+  const mine = me && l.sellerId === me.id;
+  const sold = l.status === 'sprzedane';
+  app.innerHTML = `
+  <p><a href="#/">← Wszystkie ogłoszenia</a></p>
+  <section class="detail">
+    <div class="gallery">
+      <div class="main" id="mainPh">${l.images[0] ? `<img src="${imgSrc(l.images[0])}" alt="${esc(l.title)}">` : '👕'}</div>
+      ${l.images.length > 1 ? `<div class="thumbs">${l.images.map((im, i) =>
+        `<button data-thumb="${i}" class="${i === 0 ? 'on' : ''}"><img src="${imgSrc(im)}" alt="Zdjęcie ${i + 1}"></button>`).join('')}</div>` : ''}
+    </div>
+    <div>
+      <h1>${esc(l.title)}</h1>
+      ${l.isDemo ? '<span class="badge">ogłoszenie przykładowe</span>' : ''}
+      ${sold ? '<span class="badge sold">sprzedane</span>' : ''}
+      <p class="price">${gbp(l.pricePence)}</p>
+      <dl class="kv">
+        <dt>Kategoria</dt><dd>${esc(CATEGORIES[l.category] || l.category)}</dd>
+        <dt>Stan</dt><dd>${esc(CONDITIONS[l.condition] || l.condition)}</dd>
+        ${l.brand ? `<dt>Marka</dt><dd>${esc(l.brand)}</dd>` : ''}
+        ${l.size ? `<dt>Rozmiar</dt><dd>${esc(l.size)}</dd>` : ''}
+        <dt>Miasto</dt><dd>${esc(l.city || '—')}</dd>
+        <dt>Dostawa</dt><dd>${esc(DELIVERY[l.delivery] || l.delivery)}</dd>
+        <dt>Sprzedawca</dt><dd><a href="#/sprzedawca/${encodeURIComponent(l.sellerName)}">${esc(l.sellerName)}</a></dd>
+        <dt>Dodano</dt><dd>${datePl(l.createdAt)}</dd>
+      </dl>
+      ${l.description ? `<p>${esc(l.description).replace(/\n/g, '<br>')}</p>` : ''}
+      <div class="actions">
+        ${mine ? `<a class="btn" href="#/edytuj/${l.id}">Edytuj ogłoszenie</a>
+                  <button class="btn danger" id="delBtn">Usuń</button>`
+        : sold ? '<button class="btn" disabled>Sprzedane</button>'
+        : l.isDemo ? '<button class="btn" disabled>Przykład — nie na sprzedaż</button>'
+        : `<button class="btn coral" id="buyBtn">Kup teraz (test)</button>
+           <button class="btn ghost" id="chatBtn">Napisz do sprzedawcy</button>
+           <button class="btn ghost" id="favBtn">${l.favourite ? '♥ W ulubionych' : '♡ Do ulubionych'}</button>`}
+        ${me && me.role === 'admin' && !mine ? '<button class="btn danger" id="adminDelBtn">Usuń (admin)</button>' : ''}
+      </div>
+      ${!mine && !sold && !l.isDemo ? '<p class="testnote">⚠ Zakup testowy — nie pobieramy prawdziwych pieniędzy i nic nie jest wysyłane. Prawdziwe płatności (Stripe) wkrótce.</p>' : ''}
+      <div id="detailMsg"></div>
+    </div>
+  </section>`;
+  app.querySelectorAll('[data-thumb]').forEach((b) => {
+    b.onclick = () => {
+      app.querySelectorAll('[data-thumb]').forEach((x) => x.classList.remove('on'));
+      b.classList.add('on');
+      document.getElementById('mainPh').innerHTML = `<img src="${imgSrc(l.images[Number(b.dataset.thumb)])}" alt="${esc(l.title)}">`;
+    };
+  });
+  const msg = (html) => { document.getElementById('detailMsg').innerHTML = html; };
+  const buy = document.getElementById('buyBtn');
+  if (buy) buy.onclick = async () => {
+    if (!requireLogin(location.hash)) return;
+    if (!confirm(`Kupujesz testowo „${l.title}” za ${gbp(l.pricePence)}.\n\nTo zakup TESTOWY: pieniądze nie zostaną pobrane, a rzecz nie zostanie wysłana. Kontynuować?`)) return;
+    buy.disabled = true; buy.textContent = 'Przetwarzanie…';
+    try {
+      const r = await api('/api/orders', { method: 'POST', body: { listingId: l.id } });
+      msg(`<div class="okbox">✅ Zamówienie testowe przyjęte (${gbp(r.order.price_pence)}). ${esc(r.message || '')}
+        <br><a href="#/zamowienia">Zobacz moje zamówienia</a></div>`);
+      buy.textContent = 'Kupione (test)';
+    } catch (err) { msg(errBox(err.message)); buy.disabled = false; buy.textContent = 'Kup teraz (test)'; }
+  };
+  const chat = document.getElementById('chatBtn');
+  if (chat) chat.onclick = async () => {
+    if (!requireLogin(location.hash)) return;
+    try {
+      const r = await api('/api/threads', { method: 'POST', body: { listingId: l.id } });
+      location.hash = '#/czat/' + r.thread.id;
+    } catch (err) { msg(errBox(err.message)); }
+  };
+  const fav = document.getElementById('favBtn');
+  if (fav) fav.onclick = async () => {
+    if (!requireLogin(location.hash)) return;
+    try {
+      const on = fav.textContent.includes('♥');
+      await api('/api/favourites/' + l.id, { method: on ? 'DELETE' : 'POST' });
+      fav.textContent = on ? '♡ Do ulubionych' : '♥ W ulubionych';
+      toast(on ? 'Usunięto z ulubionych.' : 'Dodano do ulubionych ♥');
+    } catch (err) { toast(err.message); }
+  };
+  const del = document.getElementById('delBtn') || document.getElementById('adminDelBtn');
+  if (del) del.onclick = async () => {
+    if (!confirm('Na pewno usunąć to ogłoszenie? Tej operacji nie da się cofnąć.')) return;
+    try {
+      await api((me.role === 'admin' && !mine ? '/api/admin/listings/' : '/api/listings/') + l.id, { method: 'DELETE' });
+      toast('Ogłoszenie usunięte.');
+      location.hash = '#/';
+    } catch (err) { msg(errBox(err.message)); }
+  };
+}
+
+/* ---------- Konto: logowanie / rejestracja ---------- */
+function viewAuth(params) {
+  if (me) { location.hash = '#/moje'; return; }
+  const next = params.get('next') || '#/';
+  app.innerHTML = `
+  <section class="panel">
+    <h1>Twoje konto</h1>
+    <p class="muted">Przeglądać ogłoszenia możesz bez konta. Konto jest potrzebne, żeby wystawiać, pisać do sprzedawców i kupować.</p>
+    <div id="authMsg"></div>
+    <h2>Zaloguj się</h2>
+    <form id="loginForm">
+      <label>Email<input name="email" type="email" autocomplete="email" required></label>
+      <label>Hasło<input name="password" type="password" autocomplete="current-password" required></label>
+      <p><button class="btn" type="submit" style="width:100%">Zaloguj się</button></p>
+    </form>
+    <hr style="border-color:var(--line)">
+    <h2>Nie masz konta? Załóż je</h2>
+    <form id="registerForm">
+      <label>Nazwa użytkownika (widoczna przy ogłoszeniach)<input name="username" minlength="3" maxlength="30" required placeholder="np. AniaZLondynu"></label>
+      <label>Miasto<input name="city" maxlength="40" placeholder="np. Bracknell"></label>
+      <label>Email<input name="email" type="email" autocomplete="email" required></label>
+      <label>Hasło (min. 8 znaków)<input name="password" type="password" autocomplete="new-password" minlength="8" required></label>
+      <p><button class="btn coral" type="submit" style="width:100%">Załóż konto</button></p>
+    </form>
+  </section>`;
+  const msg = (html) => { document.getElementById('authMsg').innerHTML = html; window.scrollTo(0, 0); };
+  const submit = (formId, path, build, okText) => {
+    document.getElementById(formId).onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = e.target.querySelector('button[type=submit]');
+      btn.disabled = true;
+      try {
+        const r = await api(path, { method: 'POST', body: build(new FormData(e.target)) });
+        setAuth(r.token, r.user);
+        toast(okText + ' Cześć, ' + r.user.username + '!');
+        location.hash = next.startsWith('#') ? next : '#/';
+        route();
+      } catch (err) { msg(errBox(err.message)); btn.disabled = false; }
+    };
+  };
+  submit('loginForm', '/api/auth/login',
+    (fd) => ({ email: fd.get('email'), password: fd.get('password') }), 'Zalogowano.');
+  submit('registerForm', '/api/auth/register',
+    (fd) => ({ username: fd.get('username'), city: fd.get('city'), email: fd.get('email'), password: fd.get('password') }), 'Konto założone.');
+}
+
+/* ---------- Zdjęcia: zmniejszanie w przeglądarce ---------- */
+function resizeImage(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const max = 1200;
+      const scale = Math.min(1, max / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(img.width * scale));
+      canvas.height = Math.max(1, Math.round(img.height * scale));
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+      resolve({ mimeType: 'image/jpeg', dataBase64: dataUrl.split(',')[1], preview: dataUrl });
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Nie udało się wczytać zdjęcia „' + file.name + '”. Wybierz inne zdjęcie (JPG/PNG).')); };
+    img.src = url;
+  });
+}
+
+/* ---------- Wystawianie / edycja ---------- */
+async function viewSell(editId) {
+  if (!requireLogin(location.hash)) return;
+  let existing = null;
+  if (editId) {
+    loading();
+    try { existing = (await api('/api/listings/' + encodeURIComponent(editId))).listing; }
+    catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}</div>`; return; }
+    if (existing.sellerId !== me.id && me.role !== 'admin') {
+      app.innerHTML = '<div class="panel"><div class="err">Możesz edytować tylko własne ogłoszenia.</div></div>'; return;
+    }
+  }
+  const v = existing || {};
+  let photos = (existing ? existing.images : []).map((im) => ({ mimeType: im.mimeType, dataBase64: im.dataBase64, preview: imgSrc(im) }));
+  app.innerHTML = `
+  <section class="panel wide">
+    <h1>${editId ? 'Edytuj ogłoszenie' : 'Wystaw ogłoszenie'}</h1>
+    <div id="sellMsg"></div>
+    <form id="sellForm">
+      <label>Tytuł *<input name="title" required minlength="3" maxlength="80" value="${esc(v.title || '')}" placeholder="np. Dresy Diesel, szerokie nogawki"></label>
+      <label>Kategoria *<select name="category" required>
+        ${Object.entries(CATEGORIES).map(([k, t]) => `<option value="${k}" ${v.category === k ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+      <label>Stan *<select name="condition" required>
+        ${Object.entries(CONDITIONS).map(([k, t]) => `<option value="${k}" ${v.condition === k ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+      <label>Marka<input name="brand" maxlength="40" value="${esc(v.brand || '')}" placeholder="np. Diesel"></label>
+      <label>Rozmiar<input name="size" maxlength="20" value="${esc(v.size || '')}" placeholder="np. L albo 42" list="sizes">
+        <datalist id="sizes">${SIZES.filter(Boolean).map((s) => `<option value="${s}">`).join('')}</datalist></label>
+      <label>Cena (£) *<input name="price" type="number" required min="0.5" max="1000" step="0.01"
+        value="${v.pricePence ? (v.pricePence / 100).toFixed(2) : ''}" placeholder="np. 28"></label>
+      <label>Miasto<input name="city" maxlength="40" value="${esc(v.city || me.city || '')}"></label>
+      <label>Dostawa<select name="delivery">
+        ${Object.entries(DELIVERY).map(([k, t]) => `<option value="${k}" ${v.delivery === k ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+      <label>Opis<textarea name="description" rows="4" maxlength="1000" placeholder="Stan, wymiary, powód sprzedaży…">${esc(v.description || '')}</textarea></label>
+      ${editId ? `<label>Status<select name="status">
+        <option value="aktywne" ${v.status === 'aktywne' ? 'selected' : ''}>Aktywne</option>
+        <option value="sprzedane" ${v.status === 'sprzedane' ? 'selected' : ''}>Sprzedane</option></select></label>` : ''}
+      <label>Zdjęcia (maks. 5)</label>
+      <div class="filebox">
+        Dodaj zdjęcia z telefonu lub komputera — zmniejszymy je automatycznie przed wysyłką.
+        <input id="photoInput" type="file" accept="image/*" multiple>
+      </div>
+      <div class="previews" id="previews"></div>
+      <p class="muted" id="photoInfo"></p>
+      <p><button class="btn coral" type="submit" id="sellBtn" style="width:100%">${editId ? 'Zapisz zmiany' : 'Wystaw ogłoszenie'}</button></p>
+    </form>
+  </section>`;
+  const msg = (html) => { document.getElementById('sellMsg').innerHTML = html; if (html) window.scrollTo(0, 0); };
+  const renderPhotos = () => {
+    document.getElementById('previews').innerHTML = photos.map((p, i) =>
+      `<figure><img src="${p.preview}" alt="Zdjęcie ${i + 1}"><button type="button" data-rm="${i}" aria-label="Usuń zdjęcie">×</button></figure>`).join('');
+    document.getElementById('photoInfo').textContent = photos.length ? `Zdjęć: ${photos.length} / 5` : 'Brak zdjęć — ogłoszenie ze zdjęciem sprzedaje się dużo lepiej.';
+    document.querySelectorAll('[data-rm]').forEach((b) => { b.onclick = () => { photos.splice(Number(b.dataset.rm), 1); renderPhotos(); }; });
+  };
+  renderPhotos();
+  document.getElementById('photoInput').onchange = async (e) => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    if (!files.length) return;
+    if (photos.length + files.length > 5) { msg(errBox('Możesz dodać maksymalnie 5 zdjęć. Usuń któreś zdjęcie albo wybierz mniej plików.')); return; }
+    msg('<div class="okbox">Przygotowuję zdjęcia…</div>');
+    try {
+      for (const file of files) {
+        if (!file.type.startsWith('image/')) throw new Error('Plik „' + file.name + '” nie jest zdjęciem.');
+        photos.push(await resizeImage(file));
+      }
+      msg(''); renderPhotos();
+    } catch (err) { msg(errBox(err.message)); renderPhotos(); }
+  };
+  document.getElementById('sellForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const btn = document.getElementById('sellBtn');
+    btn.disabled = true; btn.textContent = 'Wysyłanie…';
+    const body = {
+      title: fd.get('title'), category: fd.get('category'), condition: fd.get('condition'),
+      brand: fd.get('brand'), size: fd.get('size'), city: fd.get('city'),
+      delivery: fd.get('delivery'), description: fd.get('description'),
+      priceGbp: Number(String(fd.get('price')).replace(',', '.')),
+      images: photos.map((p) => ({ mimeType: p.mimeType, dataBase64: p.dataBase64 })),
+    };
+    if (editId) body.status = fd.get('status');
+    try {
+      const r = editId
+        ? await api('/api/listings/' + editId, { method: 'PUT', body })
+        : await api('/api/listings', { method: 'POST', body });
+      toast(editId ? 'Zapisano zmiany.' : 'Ogłoszenie wystawione! 🎉');
+      location.hash = '#/ogloszenie/' + r.listing.id;
+    } catch (err) {
+      msg(errBox(err.message));
+      btn.disabled = false; btn.textContent = editId ? 'Zapisz zmiany' : 'Wystaw ogłoszenie';
+    }
+  };
+}
+
+/* ---------- Ulubione ---------- */
+async function viewFavourites() {
+  if (!requireLogin(location.hash)) return;
+  loading();
+  try {
+    const data = await api('/api/favourites');
+    app.innerHTML = `<section class="hero"><h1>♥ Ulubione</h1></section>` + (data.listings.length
+      ? `<div class="grid">${data.listings.map(cardHtml).join('')}</div>`
+      : '<div class="panel center"><p class="muted">Nie masz jeszcze ulubionych. Kliknij serduszko przy ogłoszeniu.</p><p><a class="btn" href="#/">Przeglądaj ogłoszenia</a></p></div>');
+    bindFavs(app);
+  } catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}</div>`; }
+}
+
+/* ---------- Moje konto / moje ogłoszenia / zamówienia ---------- */
+async function viewMine() {
+  if (!requireLogin(location.hash)) return;
+  loading();
+  let mineListings = [], orders = [];
+  try {
+    const [seller, ord, profile] = await Promise.all([
+      api('/api/sellers/' + encodeURIComponent(me.username)).catch(() => ({ listings: [] })),
+      api('/api/orders').catch(() => ({ orders: [] })),
+      api('/api/me'),
+    ]);
+    mineListings = seller.listings; orders = ord.orders;
+    me = profile.user; localStorage.setItem('kop_user', JSON.stringify(me)); renderNav();
+  } catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}</div>`; return; }
+  app.innerHTML = `
+  <section class="hero"><h1>Cześć, ${esc(me.username)}!</h1>
+    <p>${esc(me.city || '')}${me.role === 'admin' ? ' · konto właściciela' : ''} · na KOPciuszku od ${datePl(me.memberSince)}</p></section>
+  <div class="actions">
+    <a class="btn coral" href="#/wystaw">＋ Wystaw ogłoszenie</a>
+    <a class="btn ghost" href="#/czat">Czat</a>
+    <a class="btn ghost" href="#/zamowienia">Zamówienia (${orders.length})</a>
+    ${me.role === 'admin' ? '<a class="btn ghost" href="#/panel">Panel właściciela</a>' : ''}
+  </div>
+  <h2>Moje aktywne ogłoszenia (${mineListings.length})</h2>
+  ${mineListings.length ? `<div class="grid">${mineListings.map(cardHtml).join('')}</div>`
+    : '<p class="muted">Nie masz aktywnych ogłoszeń.</p>'}
+  <section class="panel" style="margin-left:0">
+    <h2>Profil</h2><div id="profileMsg"></div>
+    <form id="profileForm">
+      <label>Nazwa użytkownika<input name="username" minlength="3" maxlength="30" value="${esc(me.username)}"></label>
+      <label>Miasto<input name="city" maxlength="40" value="${esc(me.city || '')}"></label>
+      <label>O mnie<textarea name="bio" rows="3" maxlength="300" placeholder="Kilka słów o Tobie…">${esc(me.bio || '')}</textarea></label>
+      <p><button class="btn" type="submit">Zapisz profil</button></p>
+    </form>
+  </section>`;
+  bindFavs(app);
+  document.getElementById('profileForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      const r = await api('/api/me', { method: 'PUT', body: { username: fd.get('username'), city: fd.get('city'), bio: fd.get('bio') } });
+      me = r.user; localStorage.setItem('kop_user', JSON.stringify(me)); renderNav();
+      document.getElementById('profileMsg').innerHTML = '<div class="okbox">Profil zapisany.</div>';
+      toast('Profil zapisany.');
+    } catch (err) { document.getElementById('profileMsg').innerHTML = errBox(err.message); }
+  };
+}
+
+async function viewOrders() {
+  if (!requireLogin(location.hash)) return;
+  loading();
+  try {
+    const { orders } = await api('/api/orders');
+    const sorted = [...orders].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+    app.innerHTML = `<section class="hero"><h1>Moje zamówienia</h1>
+      <p>Zakupy i sprzedaże testowe — prawdziwe płatności (Stripe) będą podpięte w kolejnym kroku.</p></section>` +
+      (sorted.length ? `<div class="list">${sorted.map((o) => `
+        <div class="rowitem"><div class="grow">
+          <strong>${o.buyer_id === me.id ? 'Kupno' : 'Sprzedaż'} · ${gbp(o.price_pence)}</strong>
+          <div class="sub">${timePl(o.created_at)} · status: ${esc(o.status)} · prowizja KOPciuszka ${gbp(o.commission_pence)}${o.seller_id === me.id ? ' · do wypłaty ' + gbp(o.price_pence - o.commission_pence) : ''}</div>
+        </div><a class="btn small ghost" href="#/ogloszenie/${o.listing_id}">Ogłoszenie</a></div>`).join('')}</div>`
+      : '<div class="panel center"><p class="muted">Brak zamówień.</p></div>');
+  } catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}</div>`; }
+}
+
+/* ---------- Sprzedawca ---------- */
+async function viewSeller(username) {
+  loading();
+  try {
+    const data = await api('/api/sellers/' + encodeURIComponent(username));
+    const s = data.seller;
+    app.innerHTML = `<section class="hero"><h1>${esc(s.username)}</h1>
+      <p>${esc(s.city || '')}${s.memberSince ? ' · na KOPciuszku od ' + datePl(s.memberSince) : ''} · sprzedanych: ${data.soldCount}</p>
+      ${s.bio ? `<p>${esc(s.bio)}</p>` : ''}</section>
+      <h2>Ogłoszenia sprzedawcy (${data.listings.length})</h2>
+      ${data.listings.length ? `<div class="grid">${data.listings.map(cardHtml).join('')}</div>` : '<p class="muted">Brak aktywnych ogłoszeń.</p>'}`;
+    bindFavs(app);
+  } catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}<p><a href="#/">← Wróć</a></p></div>`; }
+}
+
+/* ---------- Czat ---------- */
+async function viewThreads() {
+  if (!requireLogin(location.hash)) return;
+  loading();
+  try {
+    const { threads } = await api('/api/threads');
+    const sorted = [...threads].sort((a, b) =>
+      String((b.lastMessage || {}).created_at || b.created_at).localeCompare(String((a.lastMessage || {}).created_at || a.created_at)));
+    app.innerHTML = `<section class="hero"><h1>Czat</h1><p>Rozmowy o ogłoszeniach.</p></section>` +
+      (sorted.length ? `<div class="list">${sorted.map((t) => `
+        <a class="rowitem" href="#/czat/${t.id}"><div class="grow">
+          <strong>${esc(t.listingTitle || 'Ogłoszenie')}</strong>
+          <div class="sub">${t.lastMessage ? esc(t.lastMessage.body) : 'Brak wiadomości — napisz pierwszą!'}</div>
+        </div><span class="meta">${t.lastMessage ? timePl(t.lastMessage.created_at) : ''}</span></a>`).join('')}</div>`
+      : '<div class="panel center"><p class="muted">Brak rozmów. Wejdź w ogłoszenie i kliknij „Napisz do sprzedawcy”.</p></div>');
+  } catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}</div>`; }
+}
+
+async function viewThread(id) {
+  if (!requireLogin(location.hash)) return;
+  loading();
+  let data;
+  try { data = await api('/api/threads/' + encodeURIComponent(id) + '/messages'); }
+  catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}<p><a href="#/czat">← Wszystkie rozmowy</a></p></div>`; return; }
+  const renderMsgs = (messages) => messages.length
+    ? messages.map((m) => `<div class="msg ${m.sender_id === me.id ? 'mine' : ''}">${esc(m.body).replace(/\n/g, '<br>')}<small>${timePl(m.created_at)}</small></div>`).join('')
+    : '<p class="muted center">Brak wiadomości. Przywitaj się! 👋</p>';
+  app.innerHTML = `
+  <section class="panel wide">
+    <p><a href="#/czat">← Wszystkie rozmowy</a> · <a href="#/ogloszenie/${data.thread.listing_id}">Zobacz ogłoszenie</a></p>
+    <div class="chatbox" id="chatbox">${renderMsgs(data.messages)}</div>
+    <div id="chatMsg"></div>
+    <form class="chatform" id="chatForm">
+      <input name="body" placeholder="Napisz wiadomość…" maxlength="2000" autocomplete="off" required>
+      <button class="btn" type="submit">Wyślij</button>
+    </form>
+  </section>`;
+  const box = document.getElementById('chatbox');
+  box.scrollTop = box.scrollHeight;
+  const refresh = async () => {
+    try {
+      const fresh = await api('/api/threads/' + encodeURIComponent(id) + '/messages');
+      const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+      box.innerHTML = renderMsgs(fresh.messages);
+      if (atBottom) box.scrollTop = box.scrollHeight;
+    } catch { /* cicho — kolejna próba za chwilę */ }
+  };
+  chatTimer = setInterval(refresh, 8000);
+  document.getElementById('chatForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const input = e.target.body;
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    try {
+      await api('/api/threads/' + encodeURIComponent(id) + '/messages', { method: 'POST', body: { body: text } });
+      await refresh(); box.scrollTop = box.scrollHeight;
+    } catch (err) {
+      document.getElementById('chatMsg').innerHTML = errBox(err.message);
+      input.value = text;
+    }
+  };
+}
+
+/* ---------- Panel właściciela ---------- */
+async function viewAdmin() {
+  if (!requireLogin(location.hash)) return;
+  if (me.role !== 'admin') { app.innerHTML = '<div class="panel"><div class="err">Panel właściciela jest tylko dla administratora.</div></div>'; return; }
+  loading();
+  try {
+    const [ov, users, listings] = await Promise.all([
+      api('/api/admin/overview'), api('/api/admin/users'), api('/api/listings?sort=newest'),
+    ]);
+    app.innerHTML = `
+    <section class="hero"><h1>Panel właściciela</h1><p>Witaj, ${esc(me.username)}. Tu widzisz wszystkich użytkowników i ogłoszenia.</p></section>
+    <div class="stats">
+      <div class="stat"><b>${ov.users}</b>użytkowników</div>
+      <div class="stat"><b>${ov.listingsActive}</b>aktywnych ogłoszeń</div>
+      <div class="stat"><b>${ov.listingsDemo}</b>ogłoszeń przykładowych</div>
+      <div class="stat"><b>${ov.orders}</b>zamówień (testowych)</div>
+      <div class="stat"><b>${gbp(ov.turnoverPence)}</b>obrót</div>
+      <div class="stat"><b>${gbp(ov.commissionPence)}</b>prowizja 10%</div>
+    </div>
+    <div id="adminMsg"></div>
+    ${ov.listingsDemo ? '<p><button class="btn ghost" id="removeDemo">Usuń ogłoszenia przykładowe</button></p>' : ''}
+    <h2>Użytkownicy (${users.users.length})</h2>
+    <div class="panel wide" style="margin-left:0;overflow-x:auto"><table>
+      <tr><th>Nazwa</th><th>Email</th><th>Miasto</th><th>Rola</th><th>Od</th></tr>
+      ${users.users.map((u) => `<tr><td><a href="#/sprzedawca/${encodeURIComponent(u.username)}">${esc(u.username)}</a></td>
+        <td>${esc(u.email)}</td><td>${esc(u.city || '')}</td><td>${esc(u.role)}</td><td>${datePl(u.memberSince)}</td></tr>`).join('')}
+    </table></div>
+    <h2>Aktywne ogłoszenia (${listings.listings.length})</h2>
+    ${listings.listings.length ? `<div class="grid">${listings.listings.map(cardHtml).join('')}</div>` : '<p class="muted">Brak ogłoszeń.</p>'}`;
+    bindFavs(app);
+    const rd = document.getElementById('removeDemo');
+    if (rd) rd.onclick = async () => {
+      if (!confirm('Usunąć wszystkie ogłoszenia przykładowe?')) return;
+      try {
+        const r = await api('/api/admin/remove-demo', { method: 'POST', body: {} });
+        toast('Usunięto ogłoszeń przykładowych: ' + r.removed);
+        route();
+      } catch (err) { document.getElementById('adminMsg').innerHTML = errBox(err.message); }
+    };
+  } catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}</div>`; }
+}
+
+/* ---------- Router ---------- */
+function route() {
+  if (chatTimer) { clearInterval(chatTimer); chatTimer = null; }
+  renderNav();
+  const hash = location.hash || '#/';
+  const [path, query] = hash.slice(1).split('?');
+  const params = new URLSearchParams(query || '');
+  const parts = path.split('/').filter(Boolean);
+  window.scrollTo(0, 0);
+  if (parts.length === 0) return viewHome(params);
+  if (parts[0] === 'ogloszenie' && parts[1]) return viewListing(parts[1]);
+  if (parts[0] === 'konto') return viewAuth(params);
+  if (parts[0] === 'wystaw') return viewSell(null);
+  if (parts[0] === 'edytuj' && parts[1]) return viewSell(parts[1]);
+  if (parts[0] === 'ulubione') return viewFavourites();
+  if (parts[0] === 'moje') return viewMine();
+  if (parts[0] === 'zamowienia') return viewOrders();
+  if (parts[0] === 'sprzedawca' && parts[1]) return viewSeller(decodeURIComponent(parts[1]));
+  if (parts[0] === 'czat' && parts[1]) return viewThread(parts[1]);
+  if (parts[0] === 'czat') return viewThreads();
+  if (parts[0] === 'panel') return viewAdmin();
+  app.innerHTML = '<div class="panel center"><h1>Nie ma takiej strony</h1><p><a class="btn" href="#/">Wróć do ogłoszeń</a></p></div>';
+}
+window.addEventListener('hashchange', route);
+
+/* Start: odśwież profil, jeśli token jeszcze działa. */
+(async () => {
+  if (token) {
+    try { me = (await api('/api/me')).user; localStorage.setItem('kop_user', JSON.stringify(me)); }
+    catch { /* api() wyczyściło sesję przy 401 */ }
+  }
+  route();
+})();
