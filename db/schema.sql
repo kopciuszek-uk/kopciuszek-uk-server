@@ -169,3 +169,49 @@ alter table public.orders add column if not exists payment_due_at timestamptz;
 create index if not exists orders_stripe_session_idx on public.orders (stripe_session_id);
 create index if not exists orders_status_due_idx on public.orders (status, payment_due_at);
 -- ================= KONIEC MIGRACJI: płatności Stripe =================
+
+-- =====================================================================
+-- MIGRACJA: paczki Parcel2Go (dla istniejącej bazy produkcyjnej)
+-- Wklej CAŁY blok poniżej w Supabase: SQL Editor -> New query -> Run.
+-- Blok jest idempotentny — można go uruchomić ponownie bez szkody.
+-- Uruchom PRZED wklejeniem kluczy Parcel2Go do Railway. Do czasu migracji
+-- ogłoszenia, płatności i asystent paczek działają jak dotąd, a próba
+-- zamówienia prawdziwej paczki zwraca czytelny błąd 503 o migracji.
+-- =====================================================================
+create table if not exists public.parcels (
+  id uuid primary key,
+  user_id uuid not null references public.users(id) on delete cascade,
+  status text not null default 'oczekuje_platnosci'
+    check (status in ('oczekuje_platnosci','oplacona','etykieta_gotowa','blad_rezerwacji')),
+  service_slug text not null,
+  service_name text not null default '',
+  collection_date text,
+  label_price_pence integer not null default 0,
+  markup_pence integer not null default 0,
+  total_pence integer not null default 0,
+  weight_kg text, length_cm text, width_cm text, height_cm text,
+  value_pence integer not null default 0,
+  export_reason text not null default 'prezent',
+  sender_json text not null default '{}',
+  recipient_json text not null default '{}',
+  contents_json text not null default '{}',
+  stripe_session_id text,
+  paid_at timestamptz,
+  p2g_order_id text,
+  p2g_order_line_id text,
+  p2g_hash text,
+  label_url text,
+  tracking_stage text,
+  tracking_json text,
+  error_message text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz
+);
+
+create index if not exists parcels_user_idx on public.parcels (user_id, created_at desc);
+create index if not exists parcels_p2g_line_idx on public.parcels (p2g_order_line_id);
+
+alter table public.parcels enable row level security;
+grant usage on schema public to service_role;
+grant all on public.parcels to service_role;
+-- ================= KONIEC MIGRACJI: paczki Parcel2Go =================
