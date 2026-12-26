@@ -16,6 +16,7 @@ const TABLES = {
   threads: ['id','listing_id','buyer_id','seller_id','created_at'],
   messages: ['id','thread_id','sender_id','body','created_at'],
   orders: ['id','listing_id','buyer_id','seller_id','price_pence','commission_pence','status','created_at','stripe_session_id','paid_at','payment_due_at'],
+  parcels: ['id','user_id','status','service_slug','service_name','collection_date','label_price_pence','markup_pence','total_pence','weight_kg','length_cm','width_cm','height_cm','value_pence','export_reason','sender_json','recipient_json','contents_json','stripe_session_id','paid_at','p2g_order_id','p2g_order_line_id','p2g_hash','label_url','tracking_stage','tracking_json','error_message','created_at','updated_at'],
 };
 
 function boolToInt(v) { return typeof v === 'boolean' ? (v ? 1 : 0) : v; }

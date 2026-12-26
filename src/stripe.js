@@ -84,7 +84,8 @@ function createStripeClient(env = process.env, fetchImpl = globalThis.fetch) {
     webhookConfigured: !!webhookSecret,
 
     /** Hostowana strona płatności Stripe (karta, Apple Pay, Google Pay). */
-    createCheckoutSession({ orderId, listingId, buyerId, sellerId, title, amountPence, successUrl, cancelUrl, customerEmail, expiresAtSec }) {
+    createCheckoutSession({ orderId, listingId, buyerId, sellerId, title, amountPence, successUrl, cancelUrl, customerEmail, expiresAtSec, metadata: extraMetadata }) {
+      const metadata = { orderId, listingId, buyerId, sellerId, ...(extraMetadata || {}) };
       return apiRequest('POST', '/checkout/sessions', {
         mode: 'payment',
         success_url: successUrl,
@@ -101,8 +102,8 @@ function createStripeClient(env = process.env, fetchImpl = globalThis.fetch) {
             product_data: { name: title.slice(0, 120), description: 'KOPciuszek UK' },
           },
         }],
-        metadata: { orderId, listingId, buyerId, sellerId },
-        payment_intent_data: { metadata: { orderId, listingId, buyerId, sellerId } },
+        metadata,
+        payment_intent_data: { metadata },
       });
     },
 

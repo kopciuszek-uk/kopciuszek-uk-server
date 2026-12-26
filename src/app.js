@@ -6,6 +6,7 @@ const path = require('node:path');
 const { hashPassword, verifyPassword, signToken, verifyToken } = require('./auth');
 const { analyzeParcel, answerQuestion } = require('./parcel');
 const { createStripeClient } = require('./stripe');
+const { createParcel2GoClient } = require('./parcel2go');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const STATIC_TYPES = {
@@ -49,13 +50,23 @@ const notFound = (m = 'Nie znaleziono.') => new HttpError(404, m);
 // albo licytacji przed migracją zwraca czytelny błąd 503 zamiast 500.
 function isSchemaMissingError(err) {
   const msg = String((err && err.message) || err || '');
-  return /sale_type|auction_ends_at|stripe_session_id|paid_at|payment_due_at|\bbids\b|PGRST204|PGRST205|42703|42P01|schema cache|listings_status_check|listings_sale_type_check/i.test(msg)
+  return /sale_type|auction_ends_at|stripe_session_id|paid_at|payment_due_at|\bbids\b|\bparcels\b|PGRST204|PGRST205|42703|42P01|schema cache|listings_status_check|listings_sale_type_check/i.test(msg)
     && /column|relation|table|schema|constraint|does not exist|not find|check/i.test(msg);
 }
 const paymentsSchemaUnavailable = () => new HttpError(503,
   'Płatności Stripe wymagają aktualizacji bazy danych. Administrator musi uruchomić migrację SQL w Supabase '
   + '(sekcja „MIGRACJA: płatności Stripe” w pliku db/schema.sql), a potem spróbować ponownie. '
   + 'Ogłoszenia, czat i licytacje działają bez zmian.');
+const parcelsSchemaUnavailable = () => new HttpError(503,
+  'Prawdziwe paczki wymagają aktualizacji bazy danych. Administrator musi uruchomić migrację SQL w Supabase '
+  + '(sekcja „MIGRACJA: paczki Parcel2Go” w pliku db/schema.sql), a potem spróbować ponownie. '
+  + 'Ogłoszenia, płatności i asystent paczek działają bez zmian.');
+async function withParcelsSchemaGuard(fn) {
+  try { return await fn(); } catch (err) {
+    if (isSchemaMissingError(err)) throw parcelsSchemaUnavailable();
+    throw err;
+  }
+}
 async function withPaymentsSchemaGuard(fn) {
   try { return await fn(); } catch (err) {
     if (isSchemaMissingError(err)) throw paymentsSchemaUnavailable();
@@ -211,8 +222,9 @@ async function bootstrapAdmin(store, env) {
   return admin;
 }
 
-function createApp({ store, env = process.env, stripe = null }) {
+function createApp({ store, env = process.env, stripe = null, parcel2go = null }) {
   const stripeClient = stripe || createStripeClient(env);
+  const p2g = parcel2go || createParcel2GoClient(env);
   const jwtSecret = env.JWT_SECRET;
   if (!jwtSecret || jwtSecret.length < 16) {
     throw new Error('Ustaw JWT_SECRET (min. 16 znaków) w zmiennych środowiskowych.');
@@ -942,7 +954,9 @@ function createApp({ store, env = process.env, stripe = null }) {
     }
     const event = body || {};
     if (event.type === 'checkout.session.completed' && event.data && event.data.object) {
-      await completePaidOrder(event.data.object);
+      const session = event.data.object;
+      if (session.metadata && session.metadata.kind === 'parcel') await completePaidParcel(session);
+      else await completePaidOrder(session);
     }
     return { received: true };
   });
@@ -959,6 +973,363 @@ function createApp({ store, env = process.env, stripe = null }) {
       }
     }
     return { orders: orders.map((o) => publicOrder(o, titles.get(o.listing_id))) };
+  });
+
+  // --- Prawdziwe paczki UK -> Polska (Parcel2Go) ---
+  // Bez kluczy Parcel2Go: config enabled=false, frontend pokazuje asystenta
+  // z cenami przykładowymi. Z kluczami: wycena Parcel2Go + marża, płatność
+  // Stripe, a etykieta kupowana z salda PrePay DOPIERO po potwierdzeniu
+  // płatności (webhook Stripe albo weryfikacja przy powrocie).
+  const EXPORT_REASONS = { prezent: 'Gift', sprzedaz: 'Sale', dokumenty: 'Documents' };
+  const publicParcel = (p) => ({
+    id: p.id, status: p.status, serviceSlug: p.service_slug, serviceName: p.service_name,
+    collectionDate: p.collection_date, labelPricePence: p.label_price_pence,
+    markupPence: p.markup_pence, totalPence: p.total_pence,
+    weightKg: Number(p.weight_kg), lengthCm: Number(p.length_cm),
+    widthCm: Number(p.width_cm), heightCm: Number(p.height_cm),
+    valuePence: p.value_pence, exportReason: p.export_reason,
+    sender: JSON.parse(p.sender_json || '{}'), recipient: JSON.parse(p.recipient_json || '{}'),
+    contents: JSON.parse(p.contents_json || '{}'),
+    paidAt: p.paid_at || null, p2gOrderId: p.p2g_order_id || null,
+    p2gOrderLineId: p.p2g_order_line_id || null, labelUrl: p.label_url || null,
+    trackingStage: p.tracking_stage || null,
+    tracking: p.tracking_json ? JSON.parse(p.tracking_json) : null,
+    errorMessage: p.error_message || null, createdAt: p.created_at,
+  });
+
+  function validateParcelDims(body) {
+    const num = (v) => Number(String(v ?? '').replace(',', '.'));
+    const dims = {
+      weightKg: num(body.weightKg), lengthCm: num(body.lengthCm),
+      widthCm: num(body.widthCm), heightCm: num(body.heightCm),
+      valueGbp: num(body.valueGbp),
+    };
+    if (!(dims.weightKg > 0 && dims.weightKg <= 100)) throw bad('Podaj wagę paczki w kg (do 100 kg).');
+    for (const k of ['lengthCm', 'widthCm', 'heightCm']) {
+      if (!(dims[k] > 0 && dims[k] <= 300)) throw bad('Podaj wymiary paczki w cm.');
+    }
+    if (!(dims.valueGbp > 0 && dims.valueGbp <= 10000)) throw bad('Podaj wartość zawartości w funtach (potrzebna do odprawy celnej).');
+    return dims;
+  }
+  const cleanPostcode = (v, label) => {
+    const pc = clean(v, 12).toUpperCase();
+    if (pc.length < 3) throw bad(`Podaj kod pocztowy: ${label}.`);
+    return pc;
+  };
+
+  async function quoteParcelServices(body) {
+    const dims = validateParcelDims(body);
+    const fromPostcode = cleanPostcode(body.fromPostcode, 'nadawcy w UK');
+    const toPostcode = cleanPostcode(body.toPostcode, 'odbiorcy w Polsce');
+    const exportReason = EXPORT_REASONS[clean(body.exportReason, 20)] || 'Gift';
+    const quotes = await p2g.quote({ fromPostcode, toPostcode, ...dims, exportReason });
+    const services = quotes
+      .filter((q) => q && q.Service && q.Service.Slug && Number.isFinite(Number(q.TotalPrice)))
+      .map((q) => {
+        const labelPricePence = Math.round(Number(q.TotalPrice) * 100);
+        return {
+          slug: q.Service.Slug,
+          name: q.Service.Name || q.Service.Slug,
+          courierName: q.Service.CourierName || '',
+          collectionType: q.Service.CollectionType || '',
+          deliveryType: q.Service.DeliveryType || '',
+          collectionDate: q.Collection ? String(q.Collection).slice(0, 10) : null,
+          estimatedDeliveryDate: q.EstimatedDeliveryDate ? String(q.EstimatedDeliveryDate).slice(0, 10) : null,
+          labelPricePence,
+          markupPence: p2g.markupPence,
+          totalPence: labelPricePence + p2g.markupPence,
+          requiresCustoms: !!q.RequiresCustoms,
+          itemSkuRequired: !!(q.ItemSkuRequirements && q.ItemSkuRequirements.IsRequired),
+          manufacturerIdRequired: !!(q.ManufacturerIdRequirements && q.ManufacturerIdRequirements.IsRequired),
+          barcodeRequired: !!(q.BarcodeRequirements && q.BarcodeRequirements.IsRequired),
+        };
+      })
+      .sort((a, b) => a.totalPence - b.totalPence);
+    return { dims, fromPostcode, toPostcode, exportReason, services };
+  }
+
+  route('GET', '/api/parcels/config', async () => ({
+    enabled: p2g.enabled && stripeClient.enabled,
+    parcel2goEnabled: p2g.enabled,
+    stripeEnabled: stripeClient.enabled,
+    mode: p2g.mode,
+    markupPence: p2g.markupPence,
+    webhookConfigured: p2g.webhookConfigured,
+  }));
+
+  route('POST', '/api/parcels/quote', async (req, body) => {
+    if (!p2g.enabled) {
+      return { enabled: false, source: 'przykladowe', services: [],
+        message: 'Prawdziwe ceny paczek nie są jeszcze podpięte — asystent pokazuje ceny przykładowe.' };
+    }
+    rateLimit(req, 'parcelQuote', 60, 60 * 60 * 1000);
+    const { services } = await quoteParcelServices(body);
+    return { enabled: true, source: 'parcel2go', mode: p2g.mode, services };
+  });
+
+  function validateAddress(raw, label) {
+    const a = raw && typeof raw === 'object' ? raw : {};
+    const addr = {
+      name: clean(a.name, 80), email: clean(a.email, 120), phone: clean(a.phone, 30),
+      property: clean(a.property, 40), street: clean(a.street, 100),
+      town: clean(a.town, 60), county: clean(a.county, 60),
+      postcode: clean(a.postcode, 12).toUpperCase(),
+    };
+    if (addr.name.length < 3) throw bad(`Podaj imię i nazwisko: ${label}.`);
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(addr.email)) throw bad(`Podaj prawidłowy email: ${label}.`);
+    if (addr.phone.replace(/\D/g, '').length < 7) throw bad(`Podaj numer telefonu: ${label}.`);
+    if (!addr.property || !addr.street || !addr.town) throw bad(`Podaj adres (numer domu, ulicę, miasto): ${label}.`);
+    if (addr.postcode.length < 3) throw bad(`Podaj kod pocztowy: ${label}.`);
+    return addr;
+  }
+
+  // Rezerwacja etykiety po opłaceniu Stripe. Idempotentna: jeśli zamówienie
+  // Parcel2Go już istnieje, nie tworzy drugiego; błąd rezerwacji zapisuje
+  // status 'blad_rezerwacji' (pieniądze u Dawida, zwrot ręczny w Stripe).
+  async function bookParcelLabel(parcel) {
+    if (parcel.status === 'etykieta_gotowa' || parcel.p2g_order_id) return parcel;
+    const sender = JSON.parse(parcel.sender_json);
+    const recipient = JSON.parse(parcel.recipient_json);
+    const contents = JSON.parse(parcel.contents_json);
+    const itemId = id();
+    const orderBody = {
+      Items: [{
+        Id: itemId,
+        CollectionDate: parcel.collection_date,
+        Service: parcel.service_slug,
+        Reference: parcel.id,
+        ExportReason: EXPORT_REASONS[parcel.export_reason] || 'Gift',
+        VatStatus: 'Individual',
+        RecipientVatStatus: 'Individual',
+        Parcels: [{
+          Id: '00000000-0000-0000-0000-000000000000',
+          Height: Number(parcel.height_cm), Length: Number(parcel.length_cm),
+          Width: Number(parcel.width_cm), Weight: Number(parcel.weight_kg),
+          EstimatedValue: parcel.value_pence / 100,
+          ContentsSummary: contents.description,
+          DeliveryAddress: {
+            ContactName: recipient.name, Email: recipient.email, Phone: recipient.phone,
+            Property: recipient.property, Street: recipient.street, Town: recipient.town,
+            County: recipient.county || '', Postcode: recipient.postcode, CountryIsoCode: 'POL',
+          },
+          Contents: [{
+            Description: contents.description,
+            Quantity: contents.quantity || 1,
+            EstimatedValue: parcel.value_pence / 100,
+            ...(contents.tariffCode ? { TariffCode: contents.tariffCode } : {}),
+            OriginCountry: contents.originCountry || 'GBR',
+            ...(contents.itemSku ? { ItemSku: contents.itemSku } : {}),
+            ...(contents.manufacturerId ? { ManufacturerId: contents.manufacturerId } : {}),
+            ...(contents.barcode ? { Barcode: contents.barcode } : {}),
+          }],
+        }],
+        CollectionAddress: {
+          ContactName: sender.name, Email: sender.email, Phone: sender.phone,
+          Property: sender.property, Street: sender.street, Town: sender.town,
+          County: sender.county || '', Postcode: sender.postcode, CountryIsoCode: 'GBR',
+        },
+      }],
+      CustomerDetails: {
+        Email: sender.email,
+        Forename: sender.name.split(' ')[0],
+        Surname: sender.name.split(' ').slice(1).join(' ') || sender.name,
+        Reference: parcel.id,
+      },
+    };
+    try {
+      const created = await p2g.createOrder(orderBody);
+      const line = Array.isArray(created.OrderlineIdMap) ? created.OrderlineIdMap[0] : null;
+      const payLink = created.Links && created.Links.PayWithPrePay;
+      if (!created.OrderId || !payLink) throw new Error('Parcel2Go nie zwrócił linku płatności PrePay.');
+      const paid = await p2g.payWithPrePay(payLink);
+      const links = Array.isArray(paid.Links) ? paid.Links : [];
+      const labelLink = (links.find((l) => l.Name === 'labels-a4') || links.find((l) => l.Name === 'Labels') || {}).Link || null;
+      const updated = await withParcelsSchemaGuard(() => store.update('parcels', parcel.id, {
+        status: 'etykieta_gotowa',
+        p2g_order_id: String(created.OrderId),
+        p2g_order_line_id: line ? String(line.OrderLineId) : null,
+        p2g_hash: line ? line.Hash : (created.Hash || null),
+        label_url: labelLink,
+        tracking_stage: 'OrderPlaced',
+        error_message: null,
+        updated_at: now(),
+      }));
+      return updated || parcel;
+    } catch (err) {
+      console.error('Parcel2Go: rezerwacja etykiety nieudana', parcel.id, err.message);
+      const updated = await withParcelsSchemaGuard(() => store.update('parcels', parcel.id, {
+        status: 'blad_rezerwacji',
+        error_message: 'Nie udało się kupić etykiety po płatności. Skontaktuj się z obsługą KOPciuszek UK — zwrot albo ponowna rezerwacja.',
+        updated_at: now(),
+      })).catch(() => null);
+      return updated || parcel;
+    }
+  }
+
+  // Potwierdzenie opłaconej sesji Stripe za paczkę (webhook / powrót).
+  async function completePaidParcel(session) {
+    const parcelId = session && session.metadata && session.metadata.parcelId;
+    if (!parcelId) return null;
+    const parcel = await withParcelsSchemaGuard(() => store.get('parcels', parcelId));
+    if (!parcel) return null;
+    if (parcel.status === 'etykieta_gotowa') return parcel;
+    if (session.payment_status !== 'paid') return parcel;
+    if (session.amount_total !== parcel.total_pence || session.currency !== 'gbp') {
+      console.error('Stripe: kwota/waluta sesji paczki nie zgadza się', parcel.id);
+      return parcel;
+    }
+    let current = parcel;
+    if (current.status === 'oczekuje_platnosci') {
+      current = await withParcelsSchemaGuard(() => store.update('parcels', parcel.id, {
+        status: 'oplacona', stripe_session_id: session.id, paid_at: now(), updated_at: now(),
+      })) || { ...parcel, status: 'oplacona' };
+    }
+    // Etykieta kupowana dopiero teraz, po potwierdzeniu płatności.
+    return bookParcelLabel(current);
+  }
+
+  route('POST', '/api/parcels/order', async (req, body) => {
+    const user = await requireUser(req);
+    if (!p2g.enabled) throw new HttpError(503, 'Prawdziwe paczki nie są jeszcze podpięte. Asystent pokazuje ceny przykładowe.');
+    if (!stripeClient.enabled) throw new HttpError(503, 'Płatności Stripe nie są podpięte, więc nie można zamówić paczki.');
+    rateLimit(req, 'parcelOrder', 20, 60 * 60 * 1000);
+    const sender = validateAddress(body.sender, 'nadawca');
+    const recipient = validateAddress(body.recipient, 'odbiorca');
+    const contentsRaw = body.contents && typeof body.contents === 'object' ? body.contents : {};
+    const contents = {
+      description: clean(contentsRaw.description, 200),
+      quantity: Math.min(100, Math.max(1, Number.parseInt(contentsRaw.quantity, 10) || 1)),
+      tariffCode: clean(contentsRaw.tariffCode, 12),
+      originCountry: clean(contentsRaw.originCountry, 3).toUpperCase() || 'GBR',
+      itemSku: clean(contentsRaw.itemSku, 64),
+      manufacturerId: clean(contentsRaw.manufacturerId, 32),
+      barcode: clean(contentsRaw.barcode, 32),
+    };
+    if (contents.description.length < 3) throw bad('Opisz zawartość paczki do deklaracji celnej (po angielsku, np. „used clothes”).');
+    // Cena zawsze z ponownej wyceny serwerowej — klient nie ustala kwoty.
+    const { dims, services } = await quoteParcelServices({
+      ...body, fromPostcode: sender.postcode, toPostcode: recipient.postcode,
+    });
+    const service = services.find((s) => s.slug === clean(body.serviceSlug, 120));
+    if (!service) throw new HttpError(409, 'Wybrana usługa jest już niedostępna. Pobierz wycenę jeszcze raz.');
+    if (service.itemSkuRequired && !contents.itemSku) throw bad('Ta usługa wymaga kodu produktu (ItemSku) do odprawy celnej w UE.');
+    if (service.manufacturerIdRequired && !contents.manufacturerId) throw bad('Ta usługa wymaga kodu producenta (ManufacturerId) do odprawy celnej w UE.');
+    if (service.barcodeRequired && !contents.barcode) throw bad('Ta usługa wymaga kodu kreskowego (Barcode) do odprawy celnej w UE.');
+    const collectionDate = /^\d{4}-\d{2}-\d{2}$/.test(clean(body.collectionDate, 10))
+      ? clean(body.collectionDate, 10) : service.collectionDate;
+    if (!collectionDate) throw bad('Brak daty nadania. Pobierz wycenę jeszcze raz.');
+    const parcel = await withParcelsSchemaGuard(() => store.insert('parcels', {
+      id: id(), user_id: user.id, status: 'oczekuje_platnosci',
+      service_slug: service.slug, service_name: service.name,
+      collection_date: collectionDate,
+      label_price_pence: service.labelPricePence, markup_pence: service.markupPence,
+      total_pence: service.totalPence,
+      weight_kg: String(dims.weightKg), length_cm: String(dims.lengthCm),
+      width_cm: String(dims.widthCm), height_cm: String(dims.heightCm),
+      value_pence: Math.round(dims.valueGbp * 100),
+      export_reason: EXPORT_REASONS[clean(body.exportReason, 20)] ? clean(body.exportReason, 20) : 'prezent',
+      sender_json: JSON.stringify(sender), recipient_json: JSON.stringify(recipient),
+      contents_json: JSON.stringify(contents),
+      stripe_session_id: null, paid_at: null, p2g_order_id: null,
+      p2g_order_line_id: null, p2g_hash: null, label_url: null,
+      tracking_stage: null, tracking_json: null, error_message: null,
+      created_at: now(), updated_at: now(),
+    }));
+    const base = siteBaseUrl(req);
+    const session = await stripeClient.createCheckoutSession({
+      orderId: parcel.id, listingId: null, buyerId: user.id, sellerId: null,
+      title: `Paczka UK → Polska (${service.name})`,
+      amountPence: parcel.total_pence,
+      successUrl: `${base}/#/paczka/sukces?session_id={CHECKOUT_SESSION_ID}`,
+      cancelUrl: `${base}/#/paczka`,
+      customerEmail: user.email,
+      expiresAtSec: Math.floor((Date.now() + CHECKOUT_SESSION_MS) / 1000),
+      metadata: { kind: 'parcel', parcelId: parcel.id },
+    });
+    if (!session || !session.id || !session.url) {
+      throw new HttpError(502, 'Stripe nie utworzył sesji płatności. Spróbuj ponownie.');
+    }
+    const updated = await withParcelsSchemaGuard(() => store.update('parcels', parcel.id, {
+      stripe_session_id: session.id, updated_at: now(),
+    }));
+    return {
+      status: 201,
+      data: {
+        parcel: publicParcel(updated || parcel),
+        checkoutUrl: session.url,
+        message: 'Przekierowanie do bezpiecznej płatności Stripe. Etykietę kupimy dopiero po zapłacie.',
+      },
+    };
+  });
+
+  // Powrót ze Stripe za paczkę: weryfikacja sesji + rezerwacja etykiety.
+  route('POST', '/api/parcels/verify', async (req, body) => {
+    const user = await requireUser(req);
+    if (!stripeClient.enabled) throw new HttpError(503, 'Płatności Stripe nie są jeszcze podpięte.');
+    const sessionId = clean(body.sessionId, 200);
+    if (!sessionId) throw bad('Brak identyfikatora sesji płatności.');
+    const session = await stripeClient.retrieveCheckoutSession(sessionId);
+    const parcelId = session && session.metadata && session.metadata.parcelId;
+    const existing = parcelId ? await withParcelsSchemaGuard(() => store.get('parcels', parcelId)) : null;
+    if (!existing || existing.user_id !== user.id) throw notFound('Paczka nie istnieje.');
+    const parcel = await completePaidParcel(session);
+    return { parcel: publicParcel(parcel), paid: ['oplacona', 'etykieta_gotowa', 'blad_rezerwacji'].includes(parcel.status) };
+  });
+
+  route('GET', '/api/parcels', async (req) => {
+    const user = await requireUser(req);
+    if (!p2g.enabled) return { enabled: false, parcels: [] };
+    const parcels = (await withParcelsSchemaGuard(() => store.find('parcels', { user_id: user.id })))
+      .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+    return { enabled: true, parcels: parcels.map(publicParcel) };
+  });
+
+  route('GET', '/api/parcels/:id', async (req, body, params) => {
+    const user = await requireUser(req);
+    const parcel = await withParcelsSchemaGuard(() => store.get('parcels', params.id));
+    if (!parcel || parcel.user_id !== user.id) throw notFound('Paczka nie istnieje.');
+    let current = parcel;
+    // Odśwież śledzenie przy otwarciu (webhooki aktualizują na bieżąco).
+    if (p2g.enabled && parcel.p2g_order_line_id && parcel.tracking_stage !== 'Delivered') {
+      try {
+        const t = await p2g.tracking(parcel.p2g_order_line_id);
+        current = await withParcelsSchemaGuard(() => store.update('parcels', parcel.id, {
+          tracking_stage: t.Stage && t.Stage !== 'Null' ? t.Stage : parcel.tracking_stage,
+          tracking_json: JSON.stringify({ stage: t.Stage || null, estimatedDeliveryDate: t.EstimatedDeliveryDate || null, events: (t.Results || []).slice(0, 20) }),
+          updated_at: now(),
+        })) || parcel;
+      } catch { /* śledzenie opcjonalne — pokaż ostatni znany status */ }
+    }
+    return { parcel: publicParcel(current) };
+  });
+
+  // Webhook Parcel2Go: podpis Standard Webhooks + aktualizacje śledzenia.
+  route('POST', '/api/parcel2go/webhook', async (req, body, params, query, rawBody) => {
+    if (!p2g.enabled) throw new HttpError(503, 'Paczki Parcel2Go nie są jeszcze podpięte.');
+    if (p2g.webhookConfigured) {
+      const ok = p2g.verifyWebhookSignature(rawBody || '', req.headers);
+      if (!ok) throw new HttpError(400, 'Nieprawidłowy podpis webhooka Parcel2Go.');
+    }
+    const event = body || {};
+    const payload = event.Payload || {};
+    if (!event.IsTest && payload.OrderLineId) {
+      const found = await withParcelsSchemaGuard(
+        () => store.find('parcels', { p2g_order_line_id: String(payload.OrderLineId) })).catch(() => []);
+      const parcel = found[0];
+      if (parcel) {
+        const patch = { updated_at: now() };
+        if (event.Type === 'Tracking' && payload.TrackingStage) {
+          patch.tracking_stage = payload.TrackingStage;
+          patch.tracking_json = JSON.stringify({ stage: payload.TrackingStage, dates: payload.Dates || null, webhookAt: payload.Timestamp || null });
+        }
+        if (event.Type === 'Booking') {
+          if (payload.LabelUrl) patch.label_url = payload.LabelUrl;
+          patch.tracking_json = JSON.stringify({ parcelNumbers: payload.ParcelNumbers || [], printInStoreBarcode: payload.PrintInStoreBarcode || null });
+        }
+        await withParcelsSchemaGuard(() => store.update('parcels', parcel.id, patch)).catch(() => {});
+      }
+    }
+    return { received: true };
   });
 
   // --- Asystent AI do paczek (publiczny, regułowy) ---
