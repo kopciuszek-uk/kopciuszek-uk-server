@@ -132,6 +132,12 @@ async function main() {
     ok('panel: lista użytkowników', r.data.users.length === 3);
     r = await call('POST', '/api/admin/remove-demo', { token: admin });
     ok('usuwanie ogłoszeń przykładowych', r.status === 200 && r.data.removed === 3);
+    // Restart serwera (ponowny seed przy SEED_DEMO=true) nie odtwarza demo,
+    // bo w bazie są już prawdziwe ogłoszenia.
+    const reseeded = await seedDemo(store);
+    r = await call('GET', '/api/listings');
+    ok('po usunięciu demo i restarcie przykładowe nie wracają',
+      reseeded === 0 && !r.data.listings.some((l) => l.isDemo));
 
     // --- Aukcje ---
     r = await call('POST', '/api/auth/register', { body: { email: 'ola@example.com', password: 'haslo-oli-123', username: 'OlaPL', city: 'Gdańsk' } });
