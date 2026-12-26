@@ -925,6 +925,242 @@ async function viewThread(id) {
   };
 }
 
+/* ---------- Prawdziwe paczki UK -> Polska (Parcel2Go) ---------- */
+const PARCEL_STATUS_PL = {
+  oczekuje_platnosci: '⏳ oczekuje płatności',
+  oplacona: '💳 opłacona — kupujemy etykietę',
+  etykieta_gotowa: '🏷️ etykieta gotowa',
+  blad_rezerwacji: '⚠ problem z etykietą — skontaktuj się z obsługą',
+};
+const TRACKING_STAGE_PL = {
+  OrderPlaced: 'zamówienie złożone', DroppedOff: 'nadana w punkcie',
+  Collected: 'odebrana przez kuriera', InTransit: 'w drodze',
+  AtDepot: 'w sortowni', DeliveryScheduled: 'doręczenie zaplanowane',
+  Delivered: 'doręczona ✅', MajorError: 'problem z dostawą ⚠',
+};
+function parcelCardHtml(p) {
+  return `<article class="carrier">
+    <div class="carrier-head"><strong>${esc(p.serviceName || p.serviceSlug)}</strong>
+      <span class="price">${gbp(p.totalPence)}</span></div>
+    <div class="meta">${esc(PARCEL_STATUS_PL[p.status] || p.status)}
+      ${p.trackingStage ? ' · ' + esc(TRACKING_STAGE_PL[p.trackingStage] || p.trackingStage) : ''}
+      ${p.collectionDate ? ' · nadanie: ' + esc(p.collectionDate) : ''}</div>
+    <div class="meta">Do: ${esc(p.recipient.name || '')}, ${esc(p.recipient.town || '')} ${esc(p.recipient.postcode || '')}</div>
+    ${p.errorMessage ? `<div class="warnbox">${esc(p.errorMessage)}</div>` : ''}
+    ${p.labelUrl ? `<p><a class="btn" href="${esc(p.labelUrl)}" target="_blank" rel="noopener">🏷️ Pobierz etykietę PDF</a></p>` : ''}
+  </article>`;
+}
+async function initRealParcel() {
+  const box = document.getElementById('realParcel');
+  if (!box) return;
+  let cfg;
+  try { cfg = await api('/api/parcels/config'); } catch { return; }
+  if (!cfg.enabled) return; // wyłączone: zostaje sam asystent z cenami przykładowymi
+  const warn = document.getElementById('parcelExampleWarn');
+  if (warn) warn.innerHTML = 'ℹ Prawdziwe paczki UK → Polska są włączone: ceny poniżej są prawdziwe (Parcel2Go + opłata serwisowa '
+    + gbp(cfg.markupPence) + '), płatność kartą Stripe, etykieta PDF po zapłacie. '
+    + 'Ceny w asystencie AI niżej nadal są przykładowe. Podatki celne w Polsce może zapłacić odbiorca.';
+  box.innerHTML = `
+  <section class="panel wide" style="margin-left:0">
+    <h2>🚚 Wyślij prawdziwą paczkę UK → Polska</h2>
+    <div id="realParcelMsg"></div>
+    <form id="realParcelForm">
+      <div class="row3">
+        <label>Kod pocztowy nadawcy (UK) *<input name="fromPostcode" required maxlength="12" placeholder="np. RG12 7BD"></label>
+        <label>Kod pocztowy odbiorcy (PL) *<input name="toPostcode" required maxlength="12" placeholder="np. 89-500"></label>
+        <label>Powód wysyłki
+          <select name="exportReason">
+            <option value="prezent">🎁 Prezent</option>
+            <option value="sprzedaz">🛍️ Sprzedaż</option>
+            <option value="dokumenty">📄 Dokumenty</option>
+          </select></label>
+      </div>
+      <div class="row3">
+        <label>Waga (kg) *<input name="weightKg" type="number" required min="0.1" max="100" step="0.1"></label>
+        <label>Wartość zawartości (£) *<input name="valueGbp" type="number" required min="0.01" step="0.01"></label>
+      </div>
+      <div class="row3">
+        <label>Długość (cm) *<input name="lengthCm" type="number" required min="1" max="300"></label>
+        <label>Szerokość (cm) *<input name="widthCm" type="number" required min="1" max="300"></label>
+        <label>Wysokość (cm) *<input name="heightCm" type="number" required min="1" max="300"></label>
+      </div>
+      <p><button class="btn coral" type="submit" id="quoteBtn" style="width:100%">Pokaż prawdziwe ceny</button></p>
+    </form>
+    <div id="quoteResult"></div>
+    <div id="myParcels"></div>
+  </section>`;
+  const msg = document.getElementById('realParcelMsg');
+  const loadMine = async () => {
+    if (!me) return;
+    try {
+      const r = await api('/api/parcels');
+      if (r.parcels && r.parcels.length) {
+        document.getElementById('myParcels').innerHTML =
+          '<h3>📦 Moje paczki</h3><div class="carriers">' + r.parcels.map(parcelCardHtml).join('') + '</div>';
+      }
+    } catch { /* lista opcjonalna */ }
+  };
+  loadMine();
+  let lastQuote = null;
+  document.getElementById('realParcelForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const num = (k) => Number(String(fd.get(k) || '').replace(',', '.'));
+    const body = {
+      fromPostcode: String(fd.get('fromPostcode') || '').trim(),
+      toPostcode: String(fd.get('toPostcode') || '').trim(),
+      exportReason: fd.get('exportReason'),
+      weightKg: num('weightKg'), valueGbp: num('valueGbp'),
+      lengthCm: num('lengthCm'), widthCm: num('widthCm'), heightCm: num('heightCm'),
+    };
+    const btn = document.getElementById('quoteBtn');
+    btn.disabled = true; btn.textContent = 'Pobieram ceny Parcel2Go…';
+    msg.innerHTML = '';
+    try {
+      const r = await api('/api/parcels/quote', { method: 'POST', body });
+      lastQuote = { body, services: r.services || [] };
+      const box2 = document.getElementById('quoteResult');
+      if (!lastQuote.services.length) {
+        box2.innerHTML = '<div class="warnbox">Brak usług dla tej paczki. Sprawdź wagę, wymiary i kody pocztowe.</div>';
+        return;
+      }
+      box2.innerHTML = '<h3>Wybierz usługę (cena z opłatą serwisową)</h3><div class="carriers">'
+        + lastQuote.services.map((s, i) => `<article class="carrier">
+            <div class="carrier-head"><strong>${esc(s.name)}</strong><span class="price">${gbp(s.totalPence)}</span></div>
+            <div class="meta">${esc(s.courierName)}${s.collectionType ? ' · nadanie: ' + esc(s.collectionType) : ''}
+              ${s.estimatedDeliveryDate ? ' · dostawa ok. ' + esc(s.estimatedDeliveryDate) : ''}</div>
+            <p><button type="button" class="btn" data-service="${i}">Wybieram tę usługę</button></p>
+          </article>`).join('') + '</div><div id="orderFormBox"></div>';
+      box2.querySelectorAll('[data-service]').forEach((b) => {
+        b.onclick = () => showParcelOrderForm(lastQuote, lastQuote.services[Number(b.dataset.service)], msg);
+      });
+      box2.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (err) { msg.innerHTML = errBox(err.message); }
+    finally { btn.disabled = false; btn.textContent = 'Pokaż prawdziwe ceny'; }
+  };
+}
+function addressFields(prefix, title) {
+  return `<h3>${title}</h3>
+  <div class="row3">
+    <label>Imię i nazwisko *<input name="${prefix}Name" required maxlength="80"></label>
+    <label>Email *<input name="${prefix}Email" type="email" required maxlength="120"></label>
+    <label>Telefon *<input name="${prefix}Phone" required maxlength="30"></label>
+  </div>
+  <div class="row3">
+    <label>Numer domu/mieszkania *<input name="${prefix}Property" required maxlength="40"></label>
+    <label>Ulica *<input name="${prefix}Street" required maxlength="100"></label>
+    <label>Miasto *<input name="${prefix}Town" required maxlength="60"></label>
+  </div>
+  <div class="row3">
+    <label>Kod pocztowy *<input name="${prefix}Postcode" required maxlength="12"></label>
+    <label>Powiat/województwo<input name="${prefix}County" maxlength="60"></label>
+  </div>`;
+}
+function showParcelOrderForm(quote, service, msg) {
+  const box = document.getElementById('orderFormBox');
+  if (!me) {
+    box.innerHTML = `<div class="warnbox">Zaloguj się, żeby zamówić paczkę.
+      <p><a class="btn" href="#/konto?next=${encodeURIComponent('#/paczka')}">Zaloguj się</a></p></div>`;
+    return;
+  }
+  box.innerHTML = `
+  <form id="parcelOrderForm">
+    <h3>Dane do etykiety: ${esc(service.name)} — ${gbp(service.totalPence)}</h3>
+    ${addressFields('sender', '🇬🇧 Nadawca (UK)')}
+    ${addressFields('recipient', '🇵🇱 Odbiorca (Polska)')}
+    <h3>🛃 Deklaracja celna</h3>
+    <label>Zawartość po angielsku *<input name="contentsDescription" required maxlength="200" placeholder="np. used clothes"></label>
+    <div class="row3">
+      <label>Ilość sztuk<input name="contentsQuantity" type="number" min="1" max="100" value="1"></label>
+      <label>Kod taryfowy HS (opcjonalnie)<input name="tariffCode" maxlength="12" placeholder="np. 630900"></label>
+      <label>Kraj pochodzenia<input name="originCountry" maxlength="3" value="GBR"></label>
+    </div>
+    ${service.itemSkuRequired ? '<label>Kod produktu ItemSku *<input name="itemSku" required maxlength="64"></label>' : ''}
+    ${service.manufacturerIdRequired ? '<label>Kod producenta ManufacturerId *<input name="manufacturerId" required maxlength="32"></label>' : ''}
+    ${service.barcodeRequired ? '<label>Kod kreskowy Barcode *<input name="barcode" required maxlength="32"></label>' : ''}
+    <label>Data nadania<input name="collectionDate" type="date" value="${esc(service.collectionDate || '')}"></label>
+    <p class="muted">Płacisz kartą przez Stripe ${gbp(service.totalPence)} (etykieta ${gbp(service.labelPricePence)} + opłata serwisowa ${gbp(service.markupPence)}).
+    Etykietę PDF kupimy dopiero po zapłacie. Podatki celne w Polsce może zapłacić odbiorca.</p>
+    <p><button class="btn coral" type="submit" id="parcelPayBtn" style="width:100%">Zapłać kartą ${gbp(service.totalPence)}</button></p>
+  </form>`;
+  const form = document.getElementById('parcelOrderForm');
+  form.senderPostcode.value = quote.body.fromPostcode;
+  form.recipientPostcode.value = quote.body.toPostcode;
+  if (me.email) form.senderEmail.value = me.email;
+  box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const addr = (prefix) => ({
+      name: String(fd.get(prefix + 'Name') || '').trim(),
+      email: String(fd.get(prefix + 'Email') || '').trim(),
+      phone: String(fd.get(prefix + 'Phone') || '').trim(),
+      property: String(fd.get(prefix + 'Property') || '').trim(),
+      street: String(fd.get(prefix + 'Street') || '').trim(),
+      town: String(fd.get(prefix + 'Town') || '').trim(),
+      county: String(fd.get(prefix + 'County') || '').trim(),
+      postcode: String(fd.get(prefix + 'Postcode') || '').trim(),
+    });
+    const btn = document.getElementById('parcelPayBtn');
+    btn.disabled = true; btn.textContent = 'Przekierowuję do Stripe…';
+    try {
+      const r = await api('/api/parcels/order', {
+        method: 'POST',
+        body: {
+          ...quote.body,
+          serviceSlug: service.slug,
+          collectionDate: String(fd.get('collectionDate') || ''),
+          sender: addr('sender'), recipient: addr('recipient'),
+          contents: {
+            description: String(fd.get('contentsDescription') || '').trim(),
+            quantity: Number(fd.get('contentsQuantity') || 1),
+            tariffCode: String(fd.get('tariffCode') || '').trim(),
+            originCountry: String(fd.get('originCountry') || 'GBR').trim().toUpperCase(),
+            itemSku: String(fd.get('itemSku') || '').trim(),
+            manufacturerId: String(fd.get('manufacturerId') || '').trim(),
+            barcode: String(fd.get('barcode') || '').trim(),
+          },
+        },
+      });
+      location.href = r.checkoutUrl;
+    } catch (err) {
+      msg.innerHTML = errBox(err.message);
+      btn.disabled = false; btn.textContent = 'Zapłać kartą ' + gbp(service.totalPence);
+      window.scrollTo(0, 0);
+    }
+  };
+}
+async function viewParcelSuccess(params) {
+  loading();
+  const sessionId = params.get('session_id') || '';
+  if (!me) {
+    app.innerHTML = `<section class="panel center"><h1>📦 Paczka</h1>
+      <p>Zaloguj się, żeby potwierdzić płatność i pobrać etykietę.</p>
+      <p><a class="btn" href="#/konto?next=${encodeURIComponent(location.hash)}">Zaloguj się</a></p></section>`;
+    return;
+  }
+  try {
+    const r = sessionId ? await api('/api/parcels/verify', { method: 'POST', body: { sessionId } }) : null;
+    if (r && r.parcel && r.parcel.status === 'etykieta_gotowa') {
+      app.innerHTML = `<section class="panel center"><h1>✅ Paczka opłacona, etykieta gotowa!</h1>
+        <div class="carriers" style="text-align:left">${parcelCardHtml(r.parcel)}</div>
+        <p class="muted">Wydrukuj etykietę, naklej na paczkę i nadaj ją w punkcie albo przekaż kurierowi — zależnie od wybranej usługi.</p>
+        <p><a class="btn" href="#/paczka">Moje paczki</a></p></section>`;
+    } else if (r && r.paid) {
+      app.innerHTML = `<section class="panel center"><h1>💳 Płatność przyjęta</h1>
+        <p>${esc(r.parcel.errorMessage || 'Kupujemy etykietę — odśwież tę stronę za chwilę albo sprawdź „Moje paczki”.')}</p>
+        <p><a class="btn" href="#/paczka">Moje paczki</a></p></section>`;
+    } else {
+      app.innerHTML = `<section class="panel center"><h1>⏳ Płatność w trakcie potwierdzania</h1>
+        <p>Stripe jeszcze potwierdza płatność. Odśwież tę stronę za chwilę.</p>
+        <p><a class="btn" href="#/paczka">Moje paczki</a></p></section>`;
+    }
+  } catch (err) {
+    app.innerHTML = `<section class="panel center"><h1>📦 Paczka</h1>${errBox(err.message)}
+      <p><a class="btn" href="#/paczka">Moje paczki</a></p></section>`;
+  }
+}
+
 /* ---------- Wyślij paczkę: asystent AI ---------- */
 function viewParcel() {
   app.innerHTML = `
@@ -932,7 +1168,8 @@ function viewParcel() {
     <h1>📦 Wyślij paczkę — asystent AI</h1>
     <p>Opisz, co wysyłasz między UK a Polską, a asystent podpowie, jak zapakować, na co uważać przy odprawie celnej i ile mniej więcej kosztuje wysyłka.</p>
   </section>
-  <div class="warnbox">ℹ Asystent tylko doradza. Ceny przewoźników są <strong>przykładowe</strong> — prawdziwe ceny i etykiety pojawią się po podpisaniu umowy z przewoźnikiem. Nic tu nie zamawiasz i za nic nie płacisz.</div>
+  <div class="warnbox" id="parcelExampleWarn">ℹ Asystent tylko doradza. Ceny przewoźników są <strong>przykładowe</strong> — prawdziwe ceny i etykiety pojawią się po podpisaniu umowy z przewoźnikiem. Nic tu nie zamawiasz i za nic nie płacisz.</div>
+  <div id="realParcel"></div>
   <section class="panel wide" style="margin-left:0">
     <div id="parcelMsg"></div>
     <form id="parcelForm">
@@ -1075,6 +1312,7 @@ function viewParcel() {
     ask(q);
   };
   app.querySelectorAll('[data-q]').forEach((b) => { b.onclick = () => ask(b.dataset.q); });
+  initRealParcel();
 }
 
 /* ---------- Panel właściciela ---------- */
@@ -1145,6 +1383,7 @@ function route() {
   if (parts[0] === 'sprzedawca' && parts[1]) return viewSeller(decodeURIComponent(parts[1]));
   if (parts[0] === 'czat' && parts[1]) return viewThread(parts[1]);
   if (parts[0] === 'czat') return viewThreads();
+  if (parts[0] === 'paczka' && parts[1] === 'sukces') return viewParcelSuccess(params);
   if (parts[0] === 'paczka') return viewParcel();
   if (parts[0] === 'panel') return viewAdmin();
   app.innerHTML = '<div class="panel center"><h1>Nie ma takiej strony</h1><p><a class="btn" href="#/">Wróć do ogłoszeń</a></p></div>';
