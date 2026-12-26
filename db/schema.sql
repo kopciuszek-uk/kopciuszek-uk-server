@@ -14,7 +14,10 @@ create table if not exists public.users (
   city text default '',
   bio text default '',
   role text not null default 'user' check (role in ('user','admin')),
-  created_at timestamptz not null default now()
+  created_at timestamptz not null default now(),
+  stripe_account_id text,
+  stripe_charges_enabled boolean not null default false,
+  stripe_payouts_enabled boolean not null default false
 );
 
 create table if not exists public.listings (
@@ -91,7 +94,8 @@ create table if not exists public.orders (
   created_at timestamptz not null default now(),
   stripe_session_id text,
   paid_at timestamptz,
-  payment_due_at timestamptz
+  payment_due_at timestamptz,
+  payout_type text not null default 'reczna' check (payout_type in ('reczna','automatyczna'))
 );
 
 create index if not exists listings_status_created_idx on public.listings (status, created_at desc);
@@ -215,3 +219,27 @@ alter table public.parcels enable row level security;
 grant usage on schema public to service_role;
 grant all on public.parcels to service_role;
 -- ================= KONIEC MIGRACJI: paczki Parcel2Go =================
+
+-- =====================================================================
+-- MIGRACJA: Stripe Connect (dla istniejącej bazy produkcyjnej)
+-- Wklej CAŁY blok poniżej w Supabase: SQL Editor -> New query -> Run.
+-- Blok jest idempotentny — można go uruchomić ponownie bez szkody.
+-- Do czasu migracji sprzedaż i płatności działają jak dotąd (wypłaty
+-- ręczne), a podłączenie konta wypłat zwraca czytelny błąd 503.
+-- =====================================================================
+alter table public.users add column if not exists stripe_account_id text;
+alter table public.users add column if not exists stripe_charges_enabled boolean not null default false;
+alter table public.users add column if not exists stripe_payouts_enabled boolean not null default false;
+alter table public.orders add column if not exists payout_type text not null default 'reczna';
+
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'orders_payout_type_check') then
+    alter table public.orders
+      add constraint orders_payout_type_check check (payout_type in ('reczna','automatyczna'));
+  end if;
+end $$;
+
+create unique index if not exists users_stripe_account_idx
+  on public.users (stripe_account_id) where stripe_account_id is not null;
+-- ================= KONIEC MIGRACJI: Stripe Connect =================
