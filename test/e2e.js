@@ -1045,6 +1045,14 @@ async function main() {
     ok('strona /usun-konto działa z instrukcją i kontaktem',
       pageRes.status === 200 && pageText.includes('Usuwanie konta') && pageText.includes('szafiro.ds@gmail.com'));
 
+    // Wylogowanie dostępne na telefonie: przycisk w widoku Moje konto
+    // (górna nawigacja jest ukryta w wąskim widoku mobilnym)
+    pageRes = await fetch(`${base}/app.js`);
+    pageText = await pageRes.text();
+    ok('przycisk Wyloguj w widoku Moje konto (widok mobilny)',
+      pageRes.status === 200 && pageText.includes('id="logoutBtnMine"')
+      && pageText.includes("getElementById('logoutBtnMine').onclick = doLogout"));
+
     // Brak migracji moderacji: 503 tylko dla zgłaszania/blokowania
     {
       const brokenMod = new SqliteStore(':memory:');
