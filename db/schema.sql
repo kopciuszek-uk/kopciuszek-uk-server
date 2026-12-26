@@ -30,8 +30,19 @@ create table if not exists public.listings (
   city text default '',
   description text default '',
   delivery text not null default 'oba' check (delivery in ('wysylka','odbior','oba')),
-  status text not null default 'aktywne' check (status in ('aktywne','sprzedane')),
+  status text not null default 'aktywne' check (status in ('aktywne','sprzedane','zakonczone')),
   is_demo boolean not null default false,
+  created_at timestamptz not null default now(),
+  sale_type text not null default 'kup_teraz' check (sale_type in ('kup_teraz','aukcja')),
+  auction_ends_at timestamptz
+);
+
+create table if not exists public.bids (
+  id uuid primary key,
+  listing_id uuid not null references public.listings(id) on delete cascade,
+  bidder_id uuid not null references public.users(id) on delete cascade,
+  bidder_name text not null default '',
+  amount_pence integer not null check (amount_pence >= 50),
   created_at timestamptz not null default now()
 );
 
@@ -82,8 +93,11 @@ create table if not exists public.orders (
 
 create index if not exists listings_status_created_idx on public.listings (status, created_at desc);
 create index if not exists listings_seller_idx on public.listings (seller_id);
+create index if not exists listings_auction_idx on public.listings (sale_type, status, auction_ends_at);
 create index if not exists listing_images_listing_idx on public.listing_images (listing_id, position);
 create index if not exists messages_thread_idx on public.messages (thread_id, created_at);
+create index if not exists bids_listing_amount_idx on public.bids (listing_id, amount_pence desc, created_at desc);
+create index if not exists bids_bidder_idx on public.bids (bidder_id);
 
 alter table public.users enable row level security;
 alter table public.listings enable row level security;
@@ -92,4 +106,47 @@ alter table public.favourites enable row level security;
 alter table public.threads enable row level security;
 alter table public.messages enable row level security;
 alter table public.orders enable row level security;
+alter table public.bids enable row level security;
+grant all on public.bids to service_role;
 -- Brak polityk = brak dostępu dla anon/authenticated. Serwer (service_role) działa normalnie.
+
+-- =====================================================================
+-- MIGRACJA: aukcje (dla istniejącej bazy produkcyjnej)
+-- Wklej CAŁY blok poniżej w Supabase: SQL Editor -> New query -> Run.
+-- Blok jest idempotentny — można go uruchomić ponownie bez szkody.
+-- Do czasu uruchomienia migracji zwykłe ogłoszenia, logowanie, czat
+-- i zamówienia działają jak dotąd, a wystawienie aukcji/licytacja
+-- zwraca czytelny błąd 503 o potrzebnej aktualizacji bazy.
+-- =====================================================================
+alter table public.listings add column if not exists sale_type text not null default 'kup_teraz';
+alter table public.listings add column if not exists auction_ends_at timestamptz;
+
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'listings_sale_type_check') then
+    alter table public.listings
+      add constraint listings_sale_type_check check (sale_type in ('kup_teraz','aukcja'));
+  end if;
+end $$;
+
+alter table public.listings drop constraint if exists listings_status_check;
+alter table public.listings
+  add constraint listings_status_check check (status in ('aktywne','sprzedane','zakonczone'));
+
+create table if not exists public.bids (
+  id uuid primary key,
+  listing_id uuid not null references public.listings(id) on delete cascade,
+  bidder_id uuid not null references public.users(id) on delete cascade,
+  bidder_name text not null default '',
+  amount_pence integer not null check (amount_pence >= 50),
+  created_at timestamptz not null default now()
+);
+
+create index if not exists listings_auction_idx on public.listings (sale_type, status, auction_ends_at);
+create index if not exists bids_listing_amount_idx on public.bids (listing_id, amount_pence desc, created_at desc);
+create index if not exists bids_bidder_idx on public.bids (bidder_id);
+
+alter table public.bids enable row level security;
+grant usage on schema public to service_role;
+grant all on public.bids to service_role;
+-- ===================== KONIEC MIGRACJI: aukcje =====================
