@@ -711,6 +711,205 @@ async function main() {
       }
     }
 
+    // --- Stripe Connect: automatyczne wypłaty (mock, bez sieci) ---
+    {
+      // formEncode destination charge + application fee
+      const enc = formEncode({
+        payment_intent_data: {
+          application_fee_amount: 400,
+          transfer_data: { destination: 'acct_test_1' },
+        },
+      }).join('&');
+      ok('connect formEncode: destination + application_fee_amount',
+        enc.includes('payment_intent_data%5Bapplication_fee_amount%5D=400')
+        && enc.includes('payment_intent_data%5Btransfer_data%5D%5Bdestination%5D=acct_test_1'));
+
+      const accounts = new Map();
+      let acctSeq = 0;
+      const connectSessions = new Map();
+      let connectSessionSeq = 0;
+      const mockConnectStripe = {
+        enabled: true, mode: 'test', publishableKey: 'pk_test_mock', webhookConfigured: true,
+        verifyWebhookSignature: () => true,
+        async createConnectAccount(args) {
+          const account = {
+            id: `acct_test_${++acctSeq}`, type: 'express', country: 'GB',
+            email: args.email, charges_enabled: false, payouts_enabled: false,
+            details_submitted: false, requirements: { currently_due: ['individual.verification.document'] },
+            _args: args,
+          };
+          accounts.set(account.id, account);
+          return account;
+        },
+        async createAccountLink(args) {
+          return { url: `https://connect.stripe.com/setup/e/${args.accountId}`, _args: args };
+        },
+        async retrieveAccount(accountId) {
+          const account = accounts.get(accountId);
+          if (!account) throw new Error('No such account');
+          return account;
+        },
+        async createCheckoutSession(args) {
+          const session = {
+            id: `cs_connect_${++connectSessionSeq}`,
+            url: `https://checkout.stripe.com/c/pay/cs_connect_${connectSessionSeq}`,
+            payment_status: 'unpaid', amount_total: args.amountPence, currency: 'gbp',
+            metadata: { orderId: args.orderId, listingId: args.listingId, buyerId: args.buyerId, sellerId: args.sellerId },
+            _args: args,
+          };
+          connectSessions.set(session.id, session);
+          return session;
+        },
+        async retrieveCheckoutSession(sessionId) { return connectSessions.get(sessionId); },
+      };
+      const store5 = new SqliteStore(':memory:');
+      const env5 = { ...env, PUBLIC_URL: 'https://example.test' };
+      await bootstrapAdmin(store5, env5);
+      const server5 = createApp({ store: store5, env: env5, stripe: mockConnectStripe });
+      await new Promise((res5) => server5.listen(0, res5));
+      const base5 = `http://127.0.0.1:${server5.address().port}`;
+      const call5 = async (method, path, { token, body } = {}) => {
+        const res = await fetch(base5 + path, {
+          method,
+          headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        return { status: res.status, data: await res.json().catch(() => ({})) };
+      };
+      try {
+        r = await call5('POST', '/api/auth/register', { body: { email: 'seller3@example.com', password: 'haslo-sprzedawcy', username: 'Seller3', city: 'Bracknell' } });
+        const seller3 = r.data.token;
+        r = await call5('POST', '/api/auth/register', { body: { email: 'buyer3@example.com', password: 'haslo-kupujacego', username: 'Buyer3', city: 'Londyn' } });
+        const buyer3 = r.data.token;
+
+        r = await call5('GET', '/api/connect/status');
+        ok('connect status bez logowania odrzucony (401)', r.status === 401);
+        r = await call5('GET', '/api/connect/status', { token: seller3 });
+        ok('connect status przed połączeniem: connected=false, prowizja 10%',
+          r.status === 200 && r.data.connected === false && r.data.commissionPercent === 10);
+
+        // Sprzedaż PRZED połączeniem konta: bez destination, wypłata ręczna
+        r = await call5('POST', '/api/listings', {
+          token: seller3,
+          body: { title: 'Kurtka przed Connect', category: 'damskie', condition: 'dobry', size: 'M', pricePence: 3000, city: 'Bracknell', delivery: 'oba' },
+        });
+        const jacketId = r.data.listing.id;
+        r = await call5('POST', '/api/orders', { token: buyer3, body: { listingId: jacketId } });
+        const jacketSession = [...connectSessions.values()].find((x) => x.metadata.orderId === r.data.order.id);
+        ok('checkout bez konta Connect: brak destination, payoutType ręczna',
+          r.status === 201 && !jacketSession._args.destinationAccountId
+          && r.data.order.payoutType === 'reczna');
+
+        // Onboarding: konto Express GB + link, powrót na #/wyplaty/sukces
+        r = await call5('POST', '/api/connect/onboard', { token: seller3, body: {} });
+        ok('onboard tworzy konto i zwraca link Stripe',
+          r.status === 200 && /^https:\/\/connect\.stripe\.com\//.test(r.data.url) && !!r.data.accountId);
+        const acctId = r.data.accountId;
+        ok('konto Express GB z email sprzedawcy',
+          accounts.get(acctId).country === 'GB' && accounts.get(acctId).email === 'seller3@example.com');
+        r = await call5('GET', '/api/connect/status', { token: seller3 });
+        ok('status po onboardingu: połączone, jeszcze bez wypłat, braki w requirements',
+          r.data.connected === true && r.data.payoutsEnabled === false
+          && r.data.requirementsDue.length === 1);
+        r = await call5('POST', '/api/connect/onboard', { token: seller3, body: {} });
+        ok('ponowny onboard używa tego samego konta (bez duplikatu)',
+          r.status === 200 && r.data.accountId === acctId && accounts.size === 1);
+
+        // Stripe kończy weryfikację -> webhook account.updated włącza flagi
+        const acct = accounts.get(acctId);
+        acct.charges_enabled = true; acct.payouts_enabled = true; acct.details_submitted = true;
+        acct.requirements = { currently_due: [] };
+        r = await call5('POST', '/api/stripe/webhook', {
+          body: { type: 'account.updated', data: { object: acct } },
+        });
+        ok('webhook account.updated przyjęty', r.status === 200 && r.data.received === true);
+        const sellerRow = (await store5.find('users', { email: 'seller3@example.com' }))[0];
+        ok('webhook account.updated zapisał flagi charges/payouts',
+          sellerRow.stripe_account_id === acctId
+          && sellerRow.stripe_charges_enabled === true && sellerRow.stripe_payouts_enabled === true);
+        r = await call5('GET', '/api/connect/status', { token: seller3 });
+        ok('status po weryfikacji: charges i payouts włączone',
+          r.data.chargesEnabled === true && r.data.payoutsEnabled === true);
+
+        // Sprzedaż PO połączeniu: destination charge + fee 10%
+        r = await call5('POST', '/api/listings', {
+          token: seller3,
+          body: { title: 'Sukienka po Connect', category: 'damskie', condition: 'bardzo_dobry', size: 'S', pricePence: 4000, city: 'Bracknell', delivery: 'oba' },
+        });
+        const dressId = r.data.listing.id;
+        r = await call5('POST', '/api/orders', { token: buyer3, body: { listingId: dressId } });
+        const dressOrderId = r.data.order.id;
+        const dressSession = [...connectSessions.values()].find((x) => x.metadata.orderId === dressOrderId);
+        ok('checkout z Connect: destination sprzedawcy + application fee £4 (10%)',
+          r.status === 201 && dressSession._args.destinationAccountId === acctId
+          && dressSession._args.applicationFeePence === 400
+          && r.data.order.payoutType === 'automatyczna'
+          && r.data.order.sellerPayoutPence === 3600);
+        dressSession.payment_status = 'paid';
+        r = await call5('POST', '/api/stripe/webhook', {
+          body: { type: 'checkout.session.completed', data: { object: dressSession } },
+        });
+        ok('webhook zapłaty z Connect przyjęty', r.status === 200);
+
+        // Panel właściciela: oznaczenie wypłaty + kwoty ręczne/automatyczne
+        r = await call5('POST', '/api/auth/login', { body: { email: env.ADMIN_EMAIL, password: env.ADMIN_PASSWORD } });
+        const admin5 = r.data.token;
+        r = await call5('GET', '/api/admin/orders', { token: admin5 });
+        const dressAdmin = r.data.orders.find((o) => o.id === dressOrderId);
+        ok('panel: zamówienie oznaczone wypłata automatyczna',
+          !!dressAdmin && dressAdmin.payoutType === 'automatyczna' && dressAdmin.sellerName === 'Seller3');
+        r = await call5('GET', '/api/admin/overview', { token: admin5 });
+        ok('panel: automatyczne £36 osobno, do ręcznej wypłaty £0',
+          r.data.payoutAutomaticPence === 3600 && r.data.payoutDuePence === 0);
+        r = await call5('GET', '/api/admin/users', { token: admin5 });
+        ok('panel: sprzedawca oznaczony Connect gotowy',
+          r.data.users.find((u) => u.username === 'Seller3').connectReady === true);
+
+        // Brak migracji Connect: czytelny 503 tylko dla funkcji Connect
+        const brokenStore = new SqliteStore(':memory:');
+        const origGet = brokenStore.get.bind(brokenStore);
+        brokenStore.get = async (table, rowId) => {
+          const row = await origGet(table, rowId);
+          if (table === 'users' && row) {
+            const copy = { ...row };
+            delete copy.stripe_account_id;
+            delete copy.stripe_charges_enabled;
+            delete copy.stripe_payouts_enabled;
+            return copy;
+          }
+          return row;
+        };
+        const server6 = createApp({ store: brokenStore, env: env5, stripe: mockConnectStripe });
+        await new Promise((res6) => server6.listen(0, res6));
+        try {
+          const base6 = `http://127.0.0.1:${server6.address().port}`;
+          let res6 = await fetch(`${base6}/api/auth/register`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: 'seller4@example.com', password: 'haslo-sprzedawcy', username: 'Seller4', city: 'Londyn' }),
+          });
+          const seller4 = (await res6.json()).token;
+          res6 = await fetch(`${base6}/api/connect/onboard`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${seller4}` },
+            body: '{}',
+          });
+          const data6 = await res6.json();
+          ok('brak migracji Connect: onboard zwraca 503 o migracji SQL',
+            res6.status === 503 && /MIGRACJA: Stripe Connect/.test(data6.error || ''));
+          res6 = await fetch(`${base6}/api/connect/status`, {
+            headers: { Authorization: `Bearer ${seller4}` },
+          });
+          ok('brak migracji Connect: status zwraca 503', res6.status === 503);
+          res6 = await fetch(`${base6}/api/listings`);
+          ok('brak migracji Connect: ogłoszenia działają bez zmian', res6.status === 200);
+        } finally {
+          server6.close();
+        }
+      } finally {
+        server5.close();
+      }
+    }
+
     console.log(`\nWszystkie testy przeszły: ${passed}/${passed}`);
   } finally {
     server.close();
