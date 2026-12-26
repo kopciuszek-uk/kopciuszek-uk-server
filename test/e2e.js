@@ -3,6 +3,8 @@
 const assert = require('node:assert');
 const { SqliteStore } = require('../src/db');
 const { createApp, seedDemo, bootstrapAdmin } = require('../src/app');
+const crypto = require('node:crypto');
+const { createStripeClient, formEncode } = require('../src/stripe');
 
 async function main() {
   const env = {
@@ -334,6 +336,188 @@ async function main() {
       && /€45|£39/.test(r.data.answer));
     r = await call('POST', '/api/parcel-assistant/ask', { body: { question: 'Jaka będzie jutro pogoda w Londynie?' } });
     ok('ask poza zakresem: uczciwa odpowiedź', r.status === 200 && /nie wiem/i.test(r.data.answer));
+
+
+    // --- Płatności Stripe (mock, bez sieci i prawdziwych kluczy) ---
+    {
+      const encoded = formEncode({ line_items: [{ quantity: 1, price_data: { currency: 'gbp', unit_amount: 2300 } }], metadata: { orderId: 'x' } }).join('&');
+      ok('stripe formEncode: zagnieżdżone klucze Checkout',
+        encoded.includes('line_items%5B0%5D%5Bprice_data%5D%5Bunit_amount%5D=2300')
+        && encoded.includes('metadata%5BorderId%5D=x'));
+
+      const webhookSecret = 'whsec_test_sekret_do_testow';
+      const realClient = createStripeClient({
+        STRIPE_SECRET_KEY: 'sk_test_mock', STRIPE_PUBLISHABLE_KEY: 'pk_test_mock',
+        STRIPE_WEBHOOK_SECRET: webhookSecret,
+      });
+      const sign = (raw, secret = webhookSecret, t = Math.floor(Date.now() / 1000)) => {
+        const sig = crypto.createHmac('sha256', secret).update(`${t}.${raw}`).digest('hex');
+        return `t=${t},v1=${sig}`;
+      };
+      ok('webhook: poprawny podpis przechodzi',
+        realClient.verifyWebhookSignature('{"a":1}', sign('{"a":1}')) === true);
+      ok('webhook: zły podpis odrzucony',
+        realClient.verifyWebhookSignature('{"a":1}', sign('{"a":1}', 'whsec_inny')) === false);
+      ok('webhook: stary znacznik czasu odrzucony',
+        realClient.verifyWebhookSignature('{"a":1}', sign('{"a":1}', webhookSecret, Math.floor(Date.now() / 1000) - 3600)) === false);
+
+      const sessions = new Map();
+      let sessionSeq = 0;
+      const mockStripe = {
+        ...realClient,
+        async createCheckoutSession(args) {
+          const session = {
+            id: `cs_test_${++sessionSeq}`, url: `https://checkout.stripe.com/c/pay/cs_test_${sessionSeq}`,
+            payment_status: 'unpaid', amount_total: args.amountPence, currency: 'gbp',
+            metadata: { orderId: args.orderId, listingId: args.listingId, buyerId: args.buyerId, sellerId: args.sellerId },
+            _args: args,
+          };
+          sessions.set(session.id, session);
+          return session;
+        },
+        async retrieveCheckoutSession(sessionId) {
+          const session = sessions.get(sessionId);
+          if (!session) throw new Error('No such checkout session');
+          return session;
+        },
+      };
+      const store2 = new SqliteStore(':memory:');
+      const env2 = { ...env, PUBLIC_URL: 'https://example.test' };
+      await bootstrapAdmin(store2, env2);
+      const server2 = createApp({ store: store2, env: env2, stripe: mockStripe });
+      await new Promise((res2) => server2.listen(0, res2));
+      const base2 = `http://127.0.0.1:${server2.address().port}`;
+      const call2 = async (method, path, { token, body, raw, headers } = {}) => {
+        const res = await fetch(base2 + path, {
+          method,
+          headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(headers || {}) },
+          body: raw !== undefined ? raw : (body === undefined ? undefined : JSON.stringify(body)),
+        });
+        return { status: res.status, data: await res.json().catch(() => ({})) };
+      };
+      try {
+        r = await call2('GET', '/api/payments/config');
+        ok('config: Stripe włączony w trybie testowym',
+          r.data.enabled === true && r.data.mode === 'test' && r.data.publishableKey === 'pk_test_mock');
+
+        r = await call2('POST', '/api/auth/register', { body: { email: 'seller2@example.com', password: 'haslo-sprzedawcy', username: 'Seller2', city: 'Londyn' } });
+        const seller2 = r.data.token;
+        r = await call2('POST', '/api/auth/register', { body: { email: 'buyer2@example.com', password: 'haslo-kupujacego', username: 'Buyer2', city: 'Londyn' } });
+        const buyer2 = r.data.token;
+        r = await call2('POST', '/api/listings', {
+          token: seller2,
+          body: { title: 'Płaszcz na sprzedaż', category: 'damskie', condition: 'dobry', size: 'M', pricePence: 4000, city: 'Londyn', delivery: 'oba' },
+        });
+        const coatId = r.data.listing.id;
+
+        // Kup teraz -> sesja Checkout, ogłoszenie nadal aktywne
+        r = await call2('POST', '/api/orders', { token: buyer2, body: { listingId: coatId } });
+        ok('kup teraz ze Stripe: zamówienie oczekuje + URL Checkout',
+          r.status === 201 && r.data.order.status === 'oczekuje_platnosci'
+          && /^https:\/\/checkout\.stripe\.com\//.test(r.data.checkoutUrl)
+          && r.data.order.commission_pence === 400 && r.data.order.sellerPayoutPence === 3600);
+        const coatOrderId = r.data.order.id;
+        const coatSession = [...sessions.values()].find((x) => x.metadata.orderId === coatOrderId);
+        ok('sesja Checkout: kwota z bazy £40, GBP, metadata, powroty',
+          coatSession._args.amountPence === 4000
+          && coatSession._args.successUrl.includes('/#/platnosc/sukces?session_id={CHECKOUT_SESSION_ID}')
+          && coatSession._args.cancelUrl.includes('/#/platnosc/anulowana'));
+        r = await call2('GET', `/api/listings/${coatId}`);
+        ok('przed zapłatą ogłoszenie nadal aktywne', r.data.listing.status === 'aktywne');
+
+        // Webhook ze złym podpisem nie zmienia zamówienia
+        const eventRaw = JSON.stringify({ type: 'checkout.session.completed', data: { object: { ...coatSession, payment_status: 'paid' } } });
+        r = await call2('POST', '/api/stripe/webhook', { raw: eventRaw, headers: { 'Stripe-Signature': sign(eventRaw, 'whsec_zly') } });
+        ok('webhook ze złym podpisem odrzucony (400)', r.status === 400);
+        r = await call2('GET', '/api/orders', { token: buyer2 });
+        ok('po złym podpisie zamówienie nadal oczekuje',
+          r.data.orders.find((o) => o.id === coatOrderId).status === 'oczekuje_platnosci');
+
+        // Webhook z poprawnym podpisem -> opłacone + sprzedane, idempotentnie
+        r = await call2('POST', '/api/stripe/webhook', { raw: eventRaw, headers: { 'Stripe-Signature': sign(eventRaw) } });
+        ok('webhook poprawny przyjęty', r.status === 200 && r.data.received === true);
+        r = await call2('GET', `/api/listings/${coatId}`);
+        ok('po zapłacie ogłoszenie sprzedane', r.data.listing.status === 'sprzedane');
+        r = await call2('POST', '/api/stripe/webhook', { raw: eventRaw, headers: { 'Stripe-Signature': sign(eventRaw) } });
+        ok('webhook idempotentny (drugi raz też 200)', r.status === 200);
+        r = await call2('GET', '/api/orders', { token: buyer2 });
+        const coatOrders = r.data.orders.filter((o) => o.id === coatOrderId);
+        ok('zamówienie opłacone raz, z paid_at i sesją',
+          coatOrders.length === 1 && coatOrders[0].status === 'oplacone'
+          && !!coatOrders[0].paid_at && coatOrders[0].stripe_session_id === coatSession.id);
+
+        // Weryfikacja przy powrocie (fallback bez webhooka)
+        r = await call2('POST', '/api/listings', {
+          token: seller2,
+          body: { title: 'Buty do weryfikacji', category: 'buty', condition: 'dobry', size: '42', pricePence: 2500, city: 'Londyn', delivery: 'oba' },
+        });
+        const shoesId = r.data.listing.id;
+        r = await call2('POST', '/api/orders', { token: buyer2, body: { listingId: shoesId } });
+        const shoesOrderId = r.data.order.id;
+        const shoesSession = [...sessions.values()].find((x) => x.metadata.orderId === shoesOrderId);
+        r = await call2('POST', '/api/checkout/verify', { token: buyer2, body: { sessionId: shoesSession.id } });
+        ok('verify przed zapłatą: paid=false, zamówienie oczekuje',
+          r.status === 200 && r.data.paid === false && r.data.order.status === 'oczekuje_platnosci');
+        shoesSession.payment_status = 'paid';
+        r = await call2('POST', '/api/checkout/verify', { token: buyer2, body: { sessionId: shoesSession.id } });
+        ok('verify po zapłacie: paid=true, zamówienie opłacone',
+          r.status === 200 && r.data.paid === true && r.data.order.status === 'oplacone');
+        r = await call2('GET', `/api/listings/${shoesId}`);
+        ok('po verify ogłoszenie sprzedane', r.data.listing.status === 'sprzedane');
+        r = await call2('POST', `/api/orders/${shoesOrderId}/checkout`, { token: buyer2, body: {} });
+        ok('ponowna zapłata opłaconego zamówienia odrzucona (409)', r.status === 409);
+
+        // Aukcja: zwycięzca dostaje zamówienie oczekujące z terminem 48 h
+        r = await call2('POST', '/api/listings', {
+          token: seller2,
+          body: { title: 'Torebka aukcja Stripe', category: 'akcesoria', condition: 'bardzo_dobry', pricePence: 1000, city: 'Londyn', delivery: 'oba', saleType: 'aukcja', auctionDurationDays: 1 },
+        });
+        const bagId = r.data.listing.id;
+        r = await call2('POST', `/api/listings/${bagId}/bids`, { token: buyer2, body: { amountPence: 1800 } });
+        ok('licytacja torebki £18', r.status === 201);
+        await store2.update('listings', bagId, { auction_ends_at: new Date(Date.now() - 60000).toISOString() });
+        r = await call2('GET', `/api/listings/${bagId}`, { token: buyer2 });
+        ok('aukcja zakończona, nie sprzedana, zwycięzca widzi zamówienie oczekujące',
+          r.data.listing.status === 'zakonczone' && r.data.listing.winnerName === 'Buyer2'
+          && r.data.listing.viewerOrder && r.data.listing.viewerOrder.status === 'oczekuje_platnosci'
+          && r.data.listing.viewerOrder.pricePence === 1800
+          && Math.abs(Date.parse(r.data.listing.viewerOrder.paymentDueAt) - (Date.now() + 48 * 3600000)) < 120000);
+        const bagOrderId = r.data.listing.viewerOrder.id;
+        r = await call2('POST', `/api/orders/${bagOrderId}/checkout`, { token: seller2, body: {} });
+        ok('sprzedawca nie może opłacić cudzego zamówienia (403)', r.status === 403);
+        r = await call2('POST', `/api/orders/${bagOrderId}/checkout`, { token: buyer2, body: {} });
+        ok('zwycięzca dostaje Checkout na £18',
+          r.status === 200 && /^https:\/\/checkout\.stripe\.com\//.test(r.data.checkoutUrl)
+          && r.data.order.price_pence === 1800 && r.data.order.commission_pence === 180);
+        const bagSession = [...sessions.values()].find((x) => x.metadata.orderId === bagOrderId);
+        bagSession.payment_status = 'paid';
+        const bagEventRaw = JSON.stringify({ type: 'checkout.session.completed', data: { object: bagSession } });
+        r = await call2('POST', '/api/stripe/webhook', { raw: bagEventRaw, headers: { 'Stripe-Signature': sign(bagEventRaw) } });
+        ok('webhook aukcji przyjęty', r.status === 200);
+        r = await call2('GET', `/api/listings/${bagId}`, { token: buyer2 });
+        ok('po zapłacie aukcji ogłoszenie sprzedane, zamówienie opłacone',
+          r.data.listing.status === 'sprzedane' && r.data.listing.viewerOrder.status === 'oplacone');
+
+        // Termin 48 h bez zapłaty -> niezapłacone
+        r = await call2('POST', '/api/listings', {
+          token: seller2,
+          body: { title: 'Czapka aukcja bez zapłaty', category: 'akcesoria', condition: 'dobry', pricePence: 500, city: 'Londyn', delivery: 'oba', saleType: 'aukcja', auctionDurationDays: 1 },
+        });
+        const capId = r.data.listing.id;
+        await call2('POST', `/api/listings/${capId}/bids`, { token: buyer2, body: { amountPence: 700 } });
+        await store2.update('listings', capId, { auction_ends_at: new Date(Date.now() - 60000).toISOString() });
+        r = await call2('GET', `/api/listings/${capId}`, { token: buyer2 });
+        const capOrderId = r.data.listing.viewerOrder.id;
+        await store2.update('orders', capOrderId, { payment_due_at: new Date(Date.now() - 60000).toISOString() });
+        r = await call2('GET', '/api/orders', { token: buyer2 });
+        ok('po terminie 48 h zamówienie niezapłacone',
+          r.data.orders.find((o) => o.id === capOrderId).status === 'niezaplacone');
+        r = await call2('POST', `/api/orders/${capOrderId}/checkout`, { token: buyer2, body: {} });
+        ok('zapłata po terminie odrzucona (409)', r.status === 409);
+      } finally {
+        server2.close();
+      }
+    }
 
     console.log(`\nWszystkie testy przeszły: ${passed}/${passed}`);
   } finally {
