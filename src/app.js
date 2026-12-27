@@ -296,12 +296,19 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     rateBuckets.set(bucketKey, arr);
   }
 
-  async function currentUser(req) {
+  // Id użytkownika z tokenu (weryfikacja HMAC jest lokalna, bez bazy) —
+  // pozwala odpalić zapytania zależne od widza (blokady, ulubione)
+  // równolegle z pobraniem samego użytkownika, zamiast sekwencyjnie.
+  function tokenUserId(req) {
     const header = req.headers.authorization || '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : null;
     const payload = verifyToken(token, jwtSecret);
-    if (!payload || !payload.sub) return null;
-    const user = await store.get('users', payload.sub);
+    return payload && payload.sub ? payload.sub : null;
+  }
+  async function currentUser(req) {
+    const userId = tokenUserId(req);
+    if (!userId) return null;
+    const user = await store.get('users', userId);
     // Konto usunięte (zanonimizowane) — stary token przestaje działać.
     if (!user || user.deleted_at || String(user.email || '').endsWith('@usuniete.kopciuszek.invalid')) return null;
     return user;
@@ -329,6 +336,9 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     if (!ids.length) return map;
     const rows = await store.query('listing_images', {
       inFilters: { listing_id: ids },
+      // firstOnly: filtr position=0 w bazie, zamiast pobierać metadane
+      // wszystkich zdjęć i odcinać je dopiero w pamięci.
+      filters: firstOnly ? { position: 0 } : {},
       select: withData ? ['id', 'listing_id', 'mime_type', 'position', 'data_base64'] : ['id', 'listing_id', 'mime_type', 'position'],
       order: { column: 'position', ascending: true },
     });
@@ -337,6 +347,20 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
       const arr = map.get(im.listing_id);
       if (!firstOnly || arr.length === 0) arr.push(im);
     }
+    return map;
+  }
+  // Metadane pierwszych zdjęć (position=0, BEZ base64) pobierane równolegle
+  // z listą ogłoszeń: id strony znamy dopiero po filtrach w pamięci, a osobna
+  // fala zapytań do Supabase kosztuje ~0,4 s (Railway -> Londyn). Wiersz to
+  // ~150 B, więc przy obecnej skali to tańsze niż kolejna fala; docelowo
+  // (setki ogłoszeń) zastąpić osadzaniem PostgREST albo RPC.
+  async function firstImagesMetadata() {
+    const rows = await store.query('listing_images', {
+      filters: { position: 0 },
+      select: ['id', 'listing_id', 'mime_type', 'position'],
+    });
+    const map = new Map();
+    for (const im of rows) if (!map.has(im.listing_id)) map.set(im.listing_id, [im]);
     return map;
   }
   // Oferty tylko dla wskazanych aukcji (bez pobierania całej tabeli bids).
@@ -471,17 +495,20 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
   // zwykłe odczyty działają bez zmian.
   function finalizeExpiredAuctions({ forceExpire = false } = {}) {
     return withAuctionLock(async () => {
-      await expireUnpaidOrders(forceExpire);
-      let expired;
-      try {
-        expired = await store.query('listings', {
+      // Wygaszanie zamówień i szukanie wygasłych aukcji są niezależne —
+      // równolegle, żeby nie dokładać kolejnej fali zapytań do Supabase.
+      // Nowo utworzone zamówienie zwycięzcy ma termin +48 h, więc równoległe
+      // wygaszanie nie może go ruszyć.
+      const [, expired] = await Promise.all([
+        expireUnpaidOrders(forceExpire),
+        store.query('listings', {
           filters: { status: 'aktywne', sale_type: 'aukcja' },
           ltFilters: { auction_ends_at: new Date().toISOString() },
-        });
-      } catch (err) {
-        if (isSchemaMissingError(err)) return;
-        throw err;
-      }
+        }).catch((err) => {
+          if (isSchemaMissingError(err)) return [];
+          throw err;
+        }),
+      ]);
       for (const l of expired) {
         try {
           const bids = await bidsForListing(l.id);
@@ -659,13 +686,29 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
 
   // --- Ogłoszenia ---
   route('GET', '/api/listings', async (req, body, params, query) => {
-    const [viewer] = await Promise.all([currentUser(req), finalizeExpiredAuctions()]);
-    const [blocked, favs, active] = await Promise.all([
-      blockedIdsFor(viewer && viewer.id),
-      favouriteIds(viewer && viewer.id),
+    // Jedna fala zapytań do Supabase: każde kolejne sekwencyjne zapytanie
+    // kosztuje ~0,4 s (Railway -> eu-west-2). Id widza bierzemy z tokenu
+    // (lokalnie), więc blokady/ulubione nie czekają na pobranie użytkownika.
+    // Finalizacja aukcji biegnie równolegle z listą; wygasłe aukcje i tak
+    // odfiltrowujemy w pamięci, więc wynik jest taki sam jak przy kolejności
+    // sekwencyjnej, a zamówienie zwycięzcy powstaje przed odpowiedzią.
+    const viewerId = tokenUserId(req);
+    const inline = inlineImagesFor(req);
+    const [viewer, , blockedRaw, favsRaw, active, firstImages] = await Promise.all([
+      currentUser(req),
+      finalizeExpiredAuctions(),
+      blockedIdsFor(viewerId),
+      favouriteIds(viewerId),
       store.query('listings', { filters: { status: 'aktywne' }, order: { column: 'created_at', ascending: false } }),
+      // Stary klient (base64) dostaje zdjęcia dopiero dla strony wyników —
+      // pobieranie base64 wszystkich pierwszych zdjęć byłoby za ciężkie.
+      inline ? Promise.resolve(null) : firstImagesMetadata(),
     ]);
-    let listings = active.filter((l) => !blocked.has(l.seller_id));
+    // Konto usunięte/brak tokenu: blokady i ulubione pobrane dla id z tokenu
+    // nie mogą wpływać na odpowiedź gościa.
+    const blocked = viewer ? blockedRaw : new Set();
+    const favs = viewer ? favsRaw : new Set();
+    let listings = active.filter((l) => !blocked.has(l.seller_id) && !auctionEnded(l));
     const saleType = query.get('saleType');
     if (SALE_TYPES.includes(saleType)) listings = listings.filter((l) => saleTypeOf(l) === saleType);
     const q = clean(query.get('q') || '', 80).toLowerCase();
@@ -687,12 +730,15 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     const offsetRaw = Number(query.get('offset'));
     const offset = Number.isInteger(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0;
     const page = listings.slice(offset, offset + limit);
+    // Druga fala tylko, gdy naprawdę potrzebna: base64 dla starego klienta
+    // albo oferty aukcji widocznych na stronie.
+    const auctionIds = page.filter(isAuction).map((l) => l.id);
     const [images, bidsByListing] = await Promise.all([
-      imagesFor(page.map((l) => l.id), { firstOnly: true, withData: inlineImagesFor(req) }),
-      bidsForListings(page.filter(isAuction).map((l) => l.id)),
+      firstImages || imagesFor(page.map((l) => l.id), { firstOnly: true, withData: inline }),
+      auctionIds.length ? bidsForListings(auctionIds) : Promise.resolve(new Map()),
     ]);
     return {
-      listings: page.map((l) => publicListing(l, images.get(l.id) || [], favs.has(l.id), bidsByListing.get(l.id) || [], inlineImagesFor(req))),
+      listings: page.map((l) => publicListing(l, images.get(l.id) || [], favs.has(l.id), bidsByListing.get(l.id) || [], inline)),
       total,
       viewer: publicUser(viewer),
     };
@@ -741,25 +787,38 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
   });
 
   route('GET', '/api/listings/:id', async (req, body, params) => {
-    const [, listing, viewer] = await Promise.all([
-      finalizeExpiredAuctions(), store.get('listings', params.id), currentUser(req),
-    ]);
-    // Finalizacja mogła zmienić status tej aukcji — odśwież wiersz, jeśli trzeba.
-    const fresh = listing && isAuction(listing) && listing.status === 'aktywne' && auctionEnded(listing)
-      ? (await store.get('listings', params.id)) || listing : listing;
-    if (!fresh) throw notFound('Ogłoszenie nie istnieje.');
-    if (viewer && fresh.seller_id && (await blockedIdsFor(viewer.id)).has(fresh.seller_id)) {
-      throw notFound('Ogłoszenie nie istnieje.'); // zablokowany sprzedawca: ogłoszenie ukryte
-    }
-    const [images, favs, bids, mine] = await Promise.all([
-      imagesFor([fresh.id], { withData: inlineImagesFor(req) }),
-      favouriteIds(viewer && viewer.id),
-      isAuction(fresh) ? bidsForListing(fresh.id).catch((err) => {
+    // Jedna fala zapytań: id ogłoszenia znamy z adresu, id widza z tokenu,
+    // więc zdjęcia/blokady/ulubione/oferty/zamówienie nie czekają na wiersz
+    // ogłoszenia ani użytkownika (każda fala to ~0,4 s do Supabase).
+    const viewerId = tokenUserId(req);
+    const [, listing, viewer, images, favsRaw, blockedRaw, bidsRaw, mineRaw] = await Promise.all([
+      finalizeExpiredAuctions(),
+      store.get('listings', params.id),
+      currentUser(req),
+      imagesFor([params.id], { withData: inlineImagesFor(req) }),
+      favouriteIds(viewerId),
+      blockedIdsFor(viewerId),
+      bidsForListing(params.id).catch((err) => {
         if (err instanceof HttpError && err.status === 503) return [];
         throw err;
-      }) : Promise.resolve([]),
-      viewer ? store.find('orders', { listing_id: fresh.id, buyer_id: viewer.id }) : Promise.resolve([]),
+      }),
+      viewerId ? store.find('orders', { listing_id: params.id, buyer_id: viewerId }) : Promise.resolve([]),
     ]);
+    // Finalizacja mogła zmienić status tej aukcji — odśwież wiersz, jeśli trzeba.
+    const wasExpired = !!(listing && isAuction(listing) && listing.status === 'aktywne' && auctionEnded(listing));
+    const fresh = wasExpired
+      ? (await store.get('listings', params.id)) || listing : listing;
+    if (!fresh) throw notFound('Ogłoszenie nie istnieje.');
+    if (viewer && fresh.seller_id && blockedRaw.has(fresh.seller_id)) {
+      throw notFound('Ogłoszenie nie istnieje.'); // zablokowany sprzedawca: ogłoszenie ukryte
+    }
+    const favs = viewer ? favsRaw : new Set();
+    const bids = isAuction(fresh) ? bidsRaw : [];
+    // Zamówienie zwycięzcy powstaje dopiero w finalizacji, więc dla właśnie
+    // wygasłej aukcji pobieramy zamówienia widza jeszcze raz (rzadka ścieżka).
+    const mine = !viewer ? []
+      : wasExpired ? await store.find('orders', { listing_id: fresh.id, buyer_id: viewer.id })
+      : mineRaw;
     const out = publicListing(fresh, images.get(fresh.id) || [], favs.has(fresh.id), bids, inlineImagesFor(req));
     out.bids = sortBids(bids).map(publicBid);
     out.viewerOrder = null;
