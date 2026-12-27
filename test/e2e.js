@@ -68,6 +68,33 @@ async function main() {
     });
     ok('Kasia wystawia ogłoszenie ze zdjęciem (201)', r.status === 201 && r.data.listing.images.length === 1);
     const listingId = r.data.listing.id;
+    const imageId = r.data.listing.images[0].id;
+    ok('zdjęcie w odpowiedzi jako URL (stary klient dostaje też base64)',
+      r.data.listing.images[0].url === `/api/images/${imageId}` && !!r.data.listing.images[0].dataBase64);
+    {
+      const imgRes = await fetch(`${base}/api/images/${imageId}`);
+      const imgBuf = Buffer.from(await imgRes.arrayBuffer());
+      ok('endpoint zdjęcia zwraca plik binarny PNG z długim cache',
+        imgRes.status === 200 && imgBuf.length > 0
+        && (imgRes.headers.get('content-type') || '').includes('image/png')
+        && (imgRes.headers.get('cache-control') || '').includes('immutable')
+        && !!imgRes.headers.get('etag'));
+      const img304 = await fetch(`${base}/api/images/${imageId}`,
+        { headers: { 'If-None-Match': imgRes.headers.get('etag') } });
+      ok('zdjęcie z ETag zwraca 304', img304.status === 304);
+      const listRes = await fetch(`${base}/api/listings`, { headers: { 'x-kop-images': 'url' } });
+      const listText = await listRes.text();
+      ok('lista ogłoszeń bez base64 zdjęć (nowy frontend)', !listText.includes('dataBase64') && listText.length < 20000);
+      const oldList = await (await fetch(`${base}/api/listings`)).json();
+      const oldListing = oldList.listings.find((l) => l.id === listingId);
+      ok('stara aplikacja nadal dostaje pierwsze zdjęcie base64 na liście',
+        oldListing.images.length === 1 && !!oldListing.images[0].dataBase64);
+      const gzRes = await fetch(`${base}/app.js?v=5`, { headers: { 'Accept-Encoding': 'gzip' } });
+      ok('app.js skompresowany gzip z cache immutable',
+        gzRes.headers.get('content-encoding') === 'gzip'
+        && (gzRes.headers.get('cache-control') || '').includes('immutable'));
+      await gzRes.text();
+    }
 
     r = await call('POST', '/api/listings', {
       token: kasia,
@@ -90,6 +117,9 @@ async function main() {
     ok('Marek nie może edytować cudzego ogłoszenia (403)', r.status === 403);
     r = await call('PUT', `/api/listings/${listingId}`, { token: kasia, body: { title: 'Sukienka w kwiaty, jak nowa', category: 'damskie', condition: 'bardzo_dobry', brand: 'Reserved', size: 'M', pricePence: 2300, city: 'Londyn', delivery: 'oba' } });
     ok('Kasia edytuje własne ogłoszenie (cena £23)', r.status === 200 && r.data.listing.pricePence === 2300 && r.data.listing.images.length === 1);
+    r = await call('PUT', `/api/listings/${listingId}`, { token: kasia, body: { title: 'Sukienka w kwiaty, jak nowa', category: 'damskie', condition: 'bardzo_dobry', brand: 'Reserved', size: 'M', pricePence: 2300, city: 'Londyn', delivery: 'oba', images: [{ id: imageId }] } });
+    ok('edycja zachowuje zdjęcie po samym id (bez base64)',
+      r.status === 200 && r.data.listing.images.length === 1 && r.data.listing.images[0].id === imageId);
 
     // Ulubione
     r = await call('POST', `/api/favourites/${listingId}`, { token: marek });
