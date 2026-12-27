@@ -428,3 +428,22 @@ i śledzenie wymagają umowy z przewoźnikiem lub pośrednikiem.
 - **Migracja**: sekcja „MIGRACJA: moderacja i usuwanie konta” w
   `db/schema.sql` (tabele `reports`, `blocks`, kolumna `users.deleted_at`).
   Przed migracją zgłaszanie/blokowanie zwraca czytelny 503, reszta działa.
+
+## Wydajność (27.12.2026)
+
+- Zdjęcia ogłoszeń nie jadą już jako base64 w JSON-ie: API zwraca
+  `images: [{id, mimeType, url}]`, a plik serwuje `GET /api/images/:id`
+  z `Cache-Control: public, max-age=31536000, immutable` i ETag (304).
+  Lista ogłoszeń zwraca tylko pierwsze zdjęcie każdego ogłoszenia.
+- Zapytania do bazy mają filtry, wybór kolumn i limity (`store.query`);
+  finalizacja dotyczy tylko wygasłych aukcji, a wygasanie nieopłaconych
+  zamówień sprawdza się najwyżej raz na minutę (widok zamówień wymusza).
+- Gzip dla HTML/JS/CSS/JSON, wersjonowane pliki statyczne (`?v=5`) z cache
+  immutable, ETag dla pozostałych, małe logo nagłówka `logo-small.webp`.
+- Frontend: routing od razu (`/api/me` w tle), równoległe pobieranie,
+  krótki cache listy/szczegółów w pamięci, prefetch ogłoszenia po
+  najechaniu/dotknięciu karty, lazy loading zdjęć na listach.
+- Edycja ogłoszenia odsyła istniejące zdjęcia samym `{id}` (bez base64).
+- Zgodność wsteczna: klienci bez nagłówka `x-kop-images: url` (aplikacja
+  Android <=1.6.1) nadal dostają `dataBase64` (na liście tylko pierwsze
+  zdjęcie); nowy frontend wysyła nagłówek i dostaje same adresy URL.
