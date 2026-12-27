@@ -2,6 +2,7 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const zlib = require('node:zlib');
 const path = require('node:path');
 const { hashPassword, verifyPassword, signToken, verifyToken } = require('./auth');
 const { analyzeParcel, answerQuestion } = require('./parcel');
@@ -158,7 +159,7 @@ function publicUser(u) {
   if (!u) return null;
   return { id: u.id, username: u.username, city: u.city || '', bio: u.bio || '', role: u.role, memberSince: u.created_at };
 }
-function publicListing(l, images = [], favourite = false, bids = []) {
+function publicListing(l, images = [], favourite = false, bids = [], inlineImages = false) {
   const saleType = saleTypeOf(l);
   const sorted = saleType === 'aukcja' ? sortBids(bids) : [];
   const top = sorted[0] || null;
@@ -177,8 +178,13 @@ function publicListing(l, images = [], favourite = false, bids = []) {
     minNextBidPence: minNextBidPence(l, sorted),
     auctionEnded: ended,
     winnerName: saleType === 'aukcja' && (l.status === 'sprzedane' || l.status === 'zakonczone') && top ? (top.bidder_name || null) : null,
-    images: images.sort((a, b) => a.position - b.position)
-      .map((im) => ({ id: im.id, mimeType: im.mime_type, dataBase64: im.data_base64 })),
+    // Zdjęcia jako osobne adresy URL z długim cache przeglądarki — wcześniej
+    // każde ogłoszenie niosło wszystkie zdjęcia base64 w JSON-ie (1,5 MB przy
+    // jednym ogłoszeniu), więc każde kliknięcie trwało kilka sekund.
+    images: [...images].sort((a, b) => a.position - b.position)
+      .map((im) => (inlineImages && im.data_base64
+        ? { id: im.id, mimeType: im.mime_type, url: `/api/images/${im.id}`, dataBase64: im.data_base64 }
+        : { id: im.id, mimeType: im.mime_type, url: `/api/images/${im.id}` })),
   };
 }
 
@@ -311,14 +317,41 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     return user;
   }
 
-  async function imagesFor(listingIds) {
-    if (!listingIds.length) return new Map();
-    const all = await store.all('listing_images');
+  // Stara aplikacja Android (<=1.6.1) nie zna adresów URL zdjęć i oczekuje
+  // dataBase64; nowy frontend wysyła nagłówek x-kop-images: url i dostaje
+  // lekką odpowiedź bez base64. Bez nagłówka zachowujemy zgodność wsteczną.
+  const inlineImagesFor = (req) => req.headers['x-kop-images'] !== 'url';
+  // Metadane zdjęć (BEZ data_base64) tylko dla wskazanych ogłoszeń.
+  // firstOnly=true: na listach zwracamy tylko pierwsze zdjęcie (miniaturkę).
+  async function imagesFor(listingIds, { firstOnly = false, withData = false } = {}) {
     const map = new Map();
-    for (const im of all) {
-      if (!listingIds.includes(im.listing_id)) continue;
+    const ids = [...new Set(listingIds.filter(Boolean))];
+    if (!ids.length) return map;
+    const rows = await store.query('listing_images', {
+      inFilters: { listing_id: ids },
+      select: withData ? ['id', 'listing_id', 'mime_type', 'position', 'data_base64'] : ['id', 'listing_id', 'mime_type', 'position'],
+      order: { column: 'position', ascending: true },
+    });
+    for (const im of rows) {
       if (!map.has(im.listing_id)) map.set(im.listing_id, []);
-      map.get(im.listing_id).push(im);
+      const arr = map.get(im.listing_id);
+      if (!firstOnly || arr.length === 0) arr.push(im);
+    }
+    return map;
+  }
+  // Oferty tylko dla wskazanych aukcji (bez pobierania całej tabeli bids).
+  async function bidsForListings(listingIds) {
+    const map = new Map();
+    const ids = [...new Set(listingIds.filter(Boolean))];
+    if (!ids.length) return map;
+    try {
+      const rows = await store.query('bids', { inFilters: { listing_id: ids } });
+      for (const b of rows) {
+        if (!map.has(b.listing_id)) map.set(b.listing_id, []);
+        map.get(b.listing_id).push(b);
+      }
+    } catch (err) {
+      if (!isSchemaMissingError(err)) throw err; // przed migracją: brak ofert
     }
     return map;
   }
@@ -369,24 +402,6 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     return p;
   }
 
-  // Ogłoszenia + oferty. Tabelę bids odpytujemy TYLKO, gdy istnieje jakaś
-  // aukcja — przed migracją aukcji nie ma, więc zwykłe odczyty działają.
-  async function auctionState() {
-    const listings = await store.all('listings');
-    const bidsByListing = new Map();
-    if (!listings.some(isAuction)) return { listings, bidsByListing, bidsAvailable: true };
-    try {
-      for (const b of await store.all('bids')) {
-        if (!bidsByListing.has(b.listing_id)) bidsByListing.set(b.listing_id, []);
-        bidsByListing.get(b.listing_id).push(b);
-      }
-      return { listings, bidsByListing, bidsAvailable: true };
-    } catch (err) {
-      if (isSchemaMissingError(err)) return { listings, bidsByListing, bidsAvailable: false };
-      throw err;
-    }
-  }
-
   async function finalizeOneAuction(listing, bids) {
     const sorted = sortBids(bids);
     if (sorted.length) {
@@ -430,8 +445,13 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
   // Zamówienia oczekujące płatności po terminie -> 'niezaplacone'
   // (aukcja: 48 h; Kup teraz: wygaśnięcie sesji Checkout). Bez automatycznej
   // odsprzedaży — sprzedawca może wystawić rzecz ponownie ręcznie.
-  async function expireUnpaidOrders() {
+  let lastExpireCheckMs = 0;
+  async function expireUnpaidOrders(force = false) {
     if (!stripeClient.enabled) return;
+    // Najwyżej raz na minutę przy zwykłych odczytach (widok zamówień wymusza).
+    const t = Date.now();
+    if (!force && t - lastExpireCheckMs < 60 * 1000) return;
+    lastExpireCheckMs = t;
     let orders;
     try { orders = await store.find('orders', { status: 'oczekuje_platnosci' }); }
     catch (err) { if (isSchemaMissingError(err)) return; throw err; }
@@ -445,24 +465,31 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     }
   }
 
-  function finalizeExpiredAuctions() {
+  // Finalizujemy TYLKO rzeczywiście wygasłe aktywne aukcje (zapytanie z
+  // filtrami), zamiast pobierać wszystkie ogłoszenia i oferty przy każdym
+  // odczycie. Przed migracją aukcji zapytanie zwraca błąd schematu — wtedy
+  // zwykłe odczyty działają bez zmian.
+  function finalizeExpiredAuctions({ forceExpire = false } = {}) {
     return withAuctionLock(async () => {
-      await expireUnpaidOrders();
-      const state = await auctionState();
-      if (!state.bidsAvailable) return state; // częściowa migracja: nie zgadujemy wyniku
-      const atMs = Date.now();
-      for (let i = 0; i < state.listings.length; i++) {
-        const l = state.listings[i];
-        if (isAuction(l) && l.status === 'aktywne' && auctionEnded(l, atMs)) {
-          try {
-            state.listings[i] = await finalizeOneAuction(l, state.bidsByListing.get(l.id) || []);
-          } catch (err) {
-            // Brak migracji nie może wywracać zwykłych odczytów.
-            if (!isSchemaMissingError(err)) throw err;
-          }
+      await expireUnpaidOrders(forceExpire);
+      let expired;
+      try {
+        expired = await store.query('listings', {
+          filters: { status: 'aktywne', sale_type: 'aukcja' },
+          ltFilters: { auction_ends_at: new Date().toISOString() },
+        });
+      } catch (err) {
+        if (isSchemaMissingError(err)) return;
+        throw err;
+      }
+      for (const l of expired) {
+        try {
+          const bids = await bidsForListing(l.id);
+          await finalizeOneAuction(l, bids);
+        } catch (err) {
+          if (!isSchemaMissingError(err)) throw err;
         }
       }
-      return state;
     });
   }
 
@@ -489,7 +516,7 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     if (password.length < 8) throw bad('Hasło musi mieć co najmniej 8 znaków.');
     if (username.length < 3) throw bad('Nazwa użytkownika musi mieć co najmniej 3 znaki.');
     if ((await store.find('users', { email })).length) throw bad('Konto z tym emailem już istnieje. Zaloguj się.');
-    const sameName = (await store.all('users')).some((u) => u.username.toLowerCase() === username.toLowerCase());
+    const sameName = (await store.query('users', { select: ['username'] })).some((u) => u.username.toLowerCase() === username.toLowerCase());
     if (sameName) throw bad('Ta nazwa użytkownika jest zajęta. Wybierz inną.');
     const user = {
       id: id(), email, password_hash: hashPassword(password), username,
@@ -518,7 +545,7 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     if (body.username !== undefined) {
       const username = clean(body.username, 30);
       if (username.length < 3) throw bad('Nazwa użytkownika musi mieć co najmniej 3 znaki.');
-      const clash = (await store.all('users')).some((u) => u.id !== user.id && u.username.toLowerCase() === username.toLowerCase());
+      const clash = (await store.query('users', { select: ['id', 'username'] })).some((u) => u.id !== user.id && u.username.toLowerCase() === username.toLowerCase());
       if (clash) throw bad('Ta nazwa użytkownika jest zajęta.');
       patch.username = username;
     }
@@ -632,10 +659,13 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
 
   // --- Ogłoszenia ---
   route('GET', '/api/listings', async (req, body, params, query) => {
-    const viewer = await currentUser(req);
-    const state = await finalizeExpiredAuctions();
-    const blocked = await blockedIdsFor(viewer && viewer.id);
-    let listings = state.listings.filter((l) => l.status === 'aktywne' && !blocked.has(l.seller_id));
+    const [viewer] = await Promise.all([currentUser(req), finalizeExpiredAuctions()]);
+    const [blocked, favs, active] = await Promise.all([
+      blockedIdsFor(viewer && viewer.id),
+      favouriteIds(viewer && viewer.id),
+      store.query('listings', { filters: { status: 'aktywne' }, order: { column: 'created_at', ascending: false } }),
+    ]);
+    let listings = active.filter((l) => !blocked.has(l.seller_id));
     const saleType = query.get('saleType');
     if (SALE_TYPES.includes(saleType)) listings = listings.filter((l) => saleTypeOf(l) === saleType);
     const q = clean(query.get('q') || '', 80).toLowerCase();
@@ -651,12 +681,36 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     listings.sort((a, b) => sort === 'priceAsc' ? a.price_pence - b.price_pence
       : sort === 'priceDesc' ? b.price_pence - a.price_pence
       : String(b.created_at).localeCompare(String(a.created_at)));
-    const images = await imagesFor(listings.map((l) => l.id));
-    const favs = await favouriteIds(viewer && viewer.id);
+    const total = listings.length;
+    const limitRaw = Number(query.get('limit'));
+    const limit = Number.isInteger(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 200) : 100;
+    const offsetRaw = Number(query.get('offset'));
+    const offset = Number.isInteger(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0;
+    const page = listings.slice(offset, offset + limit);
+    const [images, bidsByListing] = await Promise.all([
+      imagesFor(page.map((l) => l.id), { firstOnly: true, withData: inlineImagesFor(req) }),
+      bidsForListings(page.filter(isAuction).map((l) => l.id)),
+    ]);
     return {
-      listings: listings.map((l) => publicListing(l, images.get(l.id) || [], favs.has(l.id), state.bidsByListing.get(l.id) || [])),
-      total: listings.length,
+      listings: page.map((l) => publicListing(l, images.get(l.id) || [], favs.has(l.id), bidsByListing.get(l.id) || [], inlineImagesFor(req))),
+      total,
       viewer: publicUser(viewer),
+    };
+  });
+
+  // Pojedyncze zdjęcie ogłoszenia jako plik binarny z długim cache.
+  // Treść zdjęcia pod danym id nigdy się nie zmienia (nowe zdjęcie = nowe id),
+  // więc immutable + ETag są bezpieczne.
+  route('GET', '/api/images/:id', async (req, body, params) => {
+    const im = await store.get('listing_images', params.id);
+    if (!im || !im.data_base64) throw notFound('Zdjęcie nie istnieje.');
+    const etag = `"img-${im.id}"`;
+    if ((req.headers['if-none-match'] || '') === etag) {
+      return { status: 304, raw: { buffer: Buffer.alloc(0), contentType: im.mime_type, etag } };
+    }
+    return {
+      status: 200,
+      raw: { buffer: Buffer.from(im.data_base64, 'base64'), contentType: im.mime_type, etag },
     };
   });
 
@@ -683,33 +737,39 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
       await store.insert('listings', listing);
     }
     for (const im of images) await store.insert('listing_images', { ...im, listing_id: listing.id });
-    return { status: 201, data: { listing: publicListing(listing, images) } };
+    return { status: 201, data: { listing: publicListing(listing, images, false, [], inlineImagesFor(req)) } };
   });
 
   route('GET', '/api/listings/:id', async (req, body, params) => {
-    const state = await finalizeExpiredAuctions();
-    const listing = state.listings.find((l) => l.id === params.id) || await store.get('listings', params.id);
-    if (!listing) throw notFound('Ogłoszenie nie istnieje.');
-    const viewer = await currentUser(req);
-    if (viewer && listing.seller_id && (await blockedIdsFor(viewer.id)).has(listing.seller_id)) {
+    const [, listing, viewer] = await Promise.all([
+      finalizeExpiredAuctions(), store.get('listings', params.id), currentUser(req),
+    ]);
+    // Finalizacja mogła zmienić status tej aukcji — odśwież wiersz, jeśli trzeba.
+    const fresh = listing && isAuction(listing) && listing.status === 'aktywne' && auctionEnded(listing)
+      ? (await store.get('listings', params.id)) || listing : listing;
+    if (!fresh) throw notFound('Ogłoszenie nie istnieje.');
+    if (viewer && fresh.seller_id && (await blockedIdsFor(viewer.id)).has(fresh.seller_id)) {
       throw notFound('Ogłoszenie nie istnieje.'); // zablokowany sprzedawca: ogłoszenie ukryte
     }
-    const images = await imagesFor([listing.id]);
-    const favs = await favouriteIds(viewer && viewer.id);
-    const bids = isAuction(listing) ? (state.bidsByListing.get(listing.id) || []) : [];
-    const out = publicListing(listing, images.get(listing.id) || [], favs.has(listing.id), bids);
+    const [images, favs, bids, mine] = await Promise.all([
+      imagesFor([fresh.id], { withData: inlineImagesFor(req) }),
+      favouriteIds(viewer && viewer.id),
+      isAuction(fresh) ? bidsForListing(fresh.id).catch((err) => {
+        if (err instanceof HttpError && err.status === 503) return [];
+        throw err;
+      }) : Promise.resolve([]),
+      viewer ? store.find('orders', { listing_id: fresh.id, buyer_id: viewer.id }) : Promise.resolve([]),
+    ]);
+    const out = publicListing(fresh, images.get(fresh.id) || [], favs.has(fresh.id), bids, inlineImagesFor(req));
     out.bids = sortBids(bids).map(publicBid);
     out.viewerOrder = null;
-    if (viewer) {
-      const mine = (await store.find('orders', { listing_id: listing.id, buyer_id: viewer.id }))
-        .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
-      if (mine.length) {
-        const o = mine[0];
-        out.viewerOrder = {
-          id: o.id, status: o.status, pricePence: o.price_pence,
-          paymentDueAt: o.payment_due_at || null, paidAt: o.paid_at || null,
-        };
-      }
+    const sortedMine = [...mine].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+    if (sortedMine.length) {
+      const o = sortedMine[0];
+      out.viewerOrder = {
+        id: o.id, status: o.status, pricePence: o.price_pence,
+        paymentDueAt: o.payment_due_at || null, paidAt: o.paid_at || null,
+      };
     }
     return { listing: out };
   });
@@ -757,13 +817,13 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
           auction_ends_at: new Date(endsMs + ANTI_SNIPING_MS).toISOString(),
         })) || listing;
       }
-      const images = (await imagesFor([listing.id])).get(listing.id) || [];
+      const images = (await imagesFor([listing.id], { withData: inlineImagesFor(req) })).get(listing.id) || [];
       const favs = await favouriteIds(user.id);
       return {
         status: 201,
         data: {
           bid: { id: bid.id, bidderName: bid.bidder_name, amountPence: bid.amount_pence, createdAt: bid.created_at },
-          listing: publicListing(updated, images, favs.has(listing.id), [...bids, bid]),
+          listing: publicListing(updated, images, favs.has(listing.id), [...bids, bid], inlineImagesFor(req)),
         },
       };
     });
@@ -820,20 +880,50 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
       : await store.update('listings', listing.id, patch);
     let images;
     if (body.images !== undefined) {
-      images = validateImages(body.images);
-      for (const old of await store.find('listing_images', { listing_id: listing.id })) {
-        await store.remove('listing_images', old.id);
+      // Istniejące zdjęcia frontend odsyła samym {id} (bez base64) — zostają
+      // w bazie bez ponownego przesyłania; nowe przychodzą z dataBase64.
+      if (!Array.isArray(body.images) || body.images.length > MAX_IMAGES) {
+        throw bad(`Możesz dodać maksymalnie ${MAX_IMAGES} zdjęć.`);
       }
-      for (const im of images) await store.insert('listing_images', { ...im, listing_id: listing.id });
+      const oldRows = await store.query('listing_images', {
+        filters: { listing_id: listing.id },
+        select: ['id', 'listing_id', 'mime_type', 'position'],
+      });
+      const oldById = new Map(oldRows.map((im) => [im.id, im]));
+      const fresh = validateImages(body.images.filter((im) => !(im && im.id && !im.dataBase64)));
+      let freshIdx = 0;
+      images = body.images.map((im, i) => {
+        if (im && im.id && !im.dataBase64) {
+          const kept = oldById.get(im.id);
+          if (!kept) throw bad('Nieprawidłowe zdjęcie ogłoszenia.');
+          return { ...kept, position: i, _kept: true };
+        }
+        const created = fresh[freshIdx++];
+        return { ...created, position: i };
+      });
+      const keepIds = new Set(images.filter((im) => im._kept).map((im) => im.id));
+      for (const old of oldRows) {
+        if (!keepIds.has(old.id)) await store.remove('listing_images', old.id);
+      }
+      for (const im of images) {
+        if (im._kept) {
+          if (oldById.get(im.id).position !== im.position) {
+            await store.update('listing_images', im.id, { position: im.position });
+          }
+        } else {
+          const { _kept, ...row } = im;
+          await store.insert('listing_images', { ...row, listing_id: listing.id });
+        }
+      }
     } else {
-      images = (await imagesFor([listing.id])).get(listing.id) || [];
+      images = (await imagesFor([listing.id], { withData: inlineImagesFor(req) })).get(listing.id) || [];
     }
     if (isAuction(updated) && !bids.length) {
       try { bids = await bidsForListing(listing.id); } catch (err) {
         if (!(err instanceof HttpError && err.status === 503)) throw err;
       }
     }
-    return { listing: publicListing(updated, images, false, bids) };
+    return { listing: publicListing(updated, images, false, bids, inlineImagesFor(req)) };
   });
 
   async function removeListingCascade(listing) {
@@ -861,34 +951,48 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
 
   route('GET', '/api/sellers/:username', async (req, body, params) => {
     const username = decodeURIComponent(params.username);
-    const seller = (await store.all('users')).find((u) => u.username.toLowerCase() === username.toLowerCase());
-    const state = await finalizeExpiredAuctions();
-    const viewer = await currentUser(req);
+    const [, users, viewer, rows] = await Promise.all([
+      finalizeExpiredAuctions(),
+      store.query('users', { select: ['id', 'username', 'city', 'bio', 'role', 'created_at', 'deleted_at'] }),
+      currentUser(req),
+      store.query('listings', { inFilters: { status: ['aktywne', 'sprzedane'] } }),
+    ]);
+    const seller = users.find((u) => u.username.toLowerCase() === username.toLowerCase());
     const sellerBlocked = !!(viewer && seller && (await blockedIdsFor(viewer.id)).has(seller.id));
-    const listings = sellerBlocked ? [] : state.listings
-      .filter((l) => l.status === 'aktywne' && l.seller_name.toLowerCase() === username.toLowerCase());
+    const mine = rows.filter((l) => l.seller_name.toLowerCase() === username.toLowerCase());
+    const listings = sellerBlocked ? [] : mine.filter((l) => l.status === 'aktywne');
     if (!seller && !listings.length) throw notFound('Sprzedawca nie istnieje.');
-    const images = await imagesFor(listings.map((l) => l.id));
-    const sold = state.listings
-      .filter((l) => l.status === 'sprzedane' && l.seller_name.toLowerCase() === username.toLowerCase()).length;
+    const [images, bidsByListing] = await Promise.all([
+      imagesFor(listings.map((l) => l.id), { firstOnly: true, withData: inlineImagesFor(req) }),
+      bidsForListings(listings.filter(isAuction).map((l) => l.id)),
+    ]);
+    const sold = mine.filter((l) => l.status === 'sprzedane').length;
     return {
       seller: seller ? publicUser(seller) : { username, city: listings[0] ? listings[0].city : '', bio: '' },
       blocked: sellerBlocked,
       soldCount: sold,
-      listings: listings.map((l) => publicListing(l, images.get(l.id) || [], false, state.bidsByListing.get(l.id) || [])),
+      listings: listings.map((l) => publicListing(l, images.get(l.id) || [], false, bidsByListing.get(l.id) || [], inlineImagesFor(req))),
     };
   });
 
   // --- Ulubione ---
   route('GET', '/api/favourites', async (req) => {
     const user = await requireUser(req);
-    const state = await finalizeExpiredAuctions();
-    const favs = await store.find('favourites', { user_id: user.id });
-    const byId = new Map(state.listings.map((l) => [l.id, l]));
-    const listings = favs.map((f) => byId.get(f.listing_id)).filter(Boolean);
-    const images = await imagesFor(listings.map((l) => l.id));
+    const [, favs] = await Promise.all([
+      finalizeExpiredAuctions(),
+      store.find('favourites', { user_id: user.id }),
+    ]);
+    const ids = favs.map((f) => f.listing_id);
+    const rows = ids.length
+      ? await store.query('listings', { inFilters: { id: ids } }) : [];
+    const byId = new Map(rows.map((l) => [l.id, l]));
+    const listings = ids.map((listingId) => byId.get(listingId)).filter(Boolean);
+    const [images, bidsByListing] = await Promise.all([
+      imagesFor(listings.map((l) => l.id), { firstOnly: true, withData: inlineImagesFor(req) }),
+      bidsForListings(listings.filter(isAuction).map((l) => l.id)),
+    ]);
     return {
-      listings: listings.map((l) => publicListing(l, images.get(l.id) || [], true, state.bidsByListing.get(l.id) || [])),
+      listings: listings.map((l) => publicListing(l, images.get(l.id) || [], true, bidsByListing.get(l.id) || [], inlineImagesFor(req))),
     };
   });
   route('POST', '/api/favourites/:listingId', async (req, body, params) => {
@@ -992,7 +1096,7 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     const username = clean(body.username, 30);
     if (userId) target = await store.get('users', userId);
     else if (username) {
-      target = (await store.all('users')).find((u) => u.username.toLowerCase() === username.toLowerCase()) || null;
+      target = (await store.query('users', { select: ['id', 'username', 'deleted_at'] })).find((u) => u.username.toLowerCase() === username.toLowerCase()) || null;
     }
     if (!target || target.deleted_at) throw notFound('Użytkownik nie istnieje.');
     if (target.id === user.id) throw bad('Nie możesz zablokować samego/samej siebie.');
@@ -1043,21 +1147,38 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
   }
   route('GET', '/api/threads', async (req) => {
     const user = await requireUser(req);
-    const threads = (await store.all('threads')).filter((t) => t.buyer_id === user.id || t.seller_id === user.id);
-    const out = [];
-    for (const t of threads) {
-      const listing = await store.get('listings', t.listing_id);
-      const otherId = t.buyer_id === user.id ? t.seller_id : t.buyer_id;
-      const other = await store.get('users', otherId);
-      const messages = (await store.find('messages', { thread_id: t.id }))
-        .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
-      out.push({
-        ...t, listingTitle: listing ? listing.title : '',
-        otherUser: { id: otherId, username: other && !other.deleted_at ? other.username : 'Konto usunięte' },
-        lastMessage: messages[messages.length - 1] || null,
-      });
-    }
-    return { threads: out };
+    const [asBuyer, asSeller] = await Promise.all([
+      store.find('threads', { buyer_id: user.id }),
+      store.find('threads', { seller_id: user.id }),
+    ]);
+    const byId = new Map();
+    for (const t of [...asBuyer, ...asSeller]) byId.set(t.id, t);
+    const threads = [...byId.values()];
+    const listingIds = [...new Set(threads.map((t) => t.listing_id).filter(Boolean))];
+    const otherIds = [...new Set(threads.map((t) => (t.buyer_id === user.id ? t.seller_id : t.buyer_id)).filter(Boolean))];
+    const [listingRows, userRows, messageRows] = await Promise.all([
+      listingIds.length ? store.query('listings', { inFilters: { id: listingIds }, select: ['id', 'title'] }) : [],
+      otherIds.length ? store.query('users', { inFilters: { id: otherIds }, select: ['id', 'username', 'deleted_at'] }) : [],
+      threads.length ? store.query('messages', {
+        inFilters: { thread_id: threads.map((t) => t.id) },
+        order: { column: 'created_at', ascending: true },
+      }) : [],
+    ]);
+    const titleById = new Map(listingRows.map((l) => [l.id, l.title]));
+    const userById = new Map(userRows.map((u) => [u.id, u]));
+    const lastByThread = new Map();
+    for (const m of messageRows) lastByThread.set(m.thread_id, m);
+    return {
+      threads: threads.map((t) => {
+        const otherId = t.buyer_id === user.id ? t.seller_id : t.buyer_id;
+        const other = userById.get(otherId);
+        return {
+          ...t, listingTitle: titleById.get(t.listing_id) || '',
+          otherUser: { id: otherId, username: other && !other.deleted_at ? other.username : 'Konto usunięte' },
+          lastMessage: lastByThread.get(t.id) || null,
+        };
+      }),
+    };
   });
   route('GET', '/api/threads/:id/messages', async (req, body, params) => {
     const { user, thread } = await threadFor(req, params.id);
@@ -1334,7 +1455,7 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
   route('POST', '/api/orders/:id/checkout', async (req, body, params) => {
     const user = await requireUser(req);
     if (!stripeClient.enabled) throw new HttpError(503, 'Płatności Stripe nie są jeszcze podpięte.');
-    await finalizeExpiredAuctions();
+    await finalizeExpiredAuctions({ forceExpire: true });
     const order = await store.get('orders', params.id);
     if (!order) throw notFound('Zamówienie nie istnieje.');
     if (order.buyer_id !== user.id) throw forbidden('To zamówienie nie należy do Ciebie.');
@@ -1397,15 +1518,18 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
 
   route('GET', '/api/orders', async (req) => {
     const user = await requireUser(req);
-    await finalizeExpiredAuctions();
-    const orders = (await store.all('orders')).filter((o) => o.buyer_id === user.id || o.seller_id === user.id);
-    const titles = new Map();
-    for (const o of orders) {
-      if (!titles.has(o.listing_id)) {
-        const l = await store.get('listings', o.listing_id);
-        titles.set(o.listing_id, l ? l.title : null);
-      }
-    }
+    await finalizeExpiredAuctions({ forceExpire: true });
+    const [asBuyer, asSeller] = await Promise.all([
+      store.find('orders', { buyer_id: user.id }),
+      store.find('orders', { seller_id: user.id }),
+    ]);
+    const byId = new Map();
+    for (const o of [...asBuyer, ...asSeller]) byId.set(o.id, o);
+    const orders = [...byId.values()];
+    const listingIds = [...new Set(orders.map((o) => o.listing_id).filter(Boolean))];
+    const titleRows = listingIds.length
+      ? await store.query('listings', { inFilters: { id: listingIds }, select: ['id', 'title'] }) : [];
+    const titles = new Map(titleRows.map((l) => [l.id, l.title]));
     return { orders: orders.map((o) => publicOrder(o, titles.get(o.listing_id))) };
   });
 
@@ -1779,9 +1903,12 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
   // --- Panel właściciela ---
   route('GET', '/api/admin/overview', async (req) => {
     await requireAdmin(req);
-    const state = await finalizeExpiredAuctions();
-    const [users, orders] = await Promise.all([store.all('users'), store.all('orders')]);
-    const listings = state.listings;
+    await finalizeExpiredAuctions();
+    const [users, orders, listings] = await Promise.all([
+      store.query('users', { select: ['id'] }),
+      store.query('orders', { select: ['id', 'status', 'price_pence', 'commission_pence', 'payout_type'] }),
+      store.query('listings', { select: ['id', 'status', 'is_demo', 'sale_type'] }),
+    ]);
     let reportsNew = null;
     try { reportsNew = (await store.find('reports', { status: 'nowe' })).length; }
     catch (err) { if (!isSchemaMissingError(err)) throw err; }
@@ -1810,7 +1937,9 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
   });
   route('GET', '/api/admin/users', async (req) => {
     await requireAdmin(req);
-    const users = await store.all('users');
+    const users = await store.query('users', {
+      select: ['id', 'email', 'username', 'city', 'bio', 'role', 'created_at', 'stripe_account_id', 'stripe_charges_enabled', 'stripe_payouts_enabled'],
+    });
     return {
       users: users.map((u) => ({
         ...publicUser(u), email: u.email,
@@ -1821,15 +1950,15 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
   });
   route('GET', '/api/admin/orders', async (req) => {
     await requireAdmin(req);
-    const orders = await store.all('orders');
-    const users = new Map((await store.all('users')).map((u) => [u.id, u.username]));
-    const titles = new Map();
-    for (const o of orders) {
-      if (!titles.has(o.listing_id)) {
-        const l = await store.get('listings', o.listing_id);
-        titles.set(o.listing_id, l ? l.title : null);
-      }
-    }
+    const [orders, userRows] = await Promise.all([
+      store.all('orders'),
+      store.query('users', { select: ['id', 'username'] }),
+    ]);
+    const users = new Map(userRows.map((u) => [u.id, u.username]));
+    const listingIds = [...new Set(orders.map((o) => o.listing_id).filter(Boolean))];
+    const titleRows = listingIds.length
+      ? await store.query('listings', { inFilters: { id: listingIds }, select: ['id', 'title'] }) : [];
+    const titles = new Map(titleRows.map((l) => [l.id, l.title]));
     const sorted = [...orders].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
     return {
       orders: sorted.map((o) => ({
@@ -1843,17 +1972,17 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     await requireAdmin(req);
     const reports = await withModerationSchemaGuard(() => store.all('reports'));
     const names = {};
-    for (const u of await store.all('users')) {
+    for (const u of await store.query('users', { select: ['id', 'username', 'deleted_at'] })) {
       names[u.id] = u.deleted_at ? 'Konto usunięte' : u.username;
     }
     const sorted = [...reports].sort((a, b) =>
       (a.status === b.status ? 0 : a.status === 'nowe' ? -1 : 1)
       || String(b.created_at).localeCompare(String(a.created_at)));
-    const out = [];
-    for (const rep of sorted) {
-      const listing = rep.listing_id ? await store.get('listings', rep.listing_id) : null;
-      out.push(publicReport(rep, names, listing ? listing.title : null));
-    }
+    const repListingIds = [...new Set(sorted.map((rep) => rep.listing_id).filter(Boolean))];
+    const repTitleRows = repListingIds.length
+      ? await store.query('listings', { inFilters: { id: repListingIds }, select: ['id', 'title'] }) : [];
+    const repTitles = new Map(repTitleRows.map((l) => [l.id, l.title]));
+    const out = sorted.map((rep) => publicReport(rep, names, repTitles.get(rep.listing_id) || null));
     return { reports: out, newCount: out.filter((r) => r.status === 'nowe').length };
   });
   route('PUT', '/api/admin/reports/:id', async (req, body, params) => {
@@ -1881,24 +2010,87 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
     return { ok: true, removed: demo.length };
   });
 
+  const staticCache = new Map();
   const server = http.createServer(async (req, res) => {
     const origin = req.headers.origin;
     const corsOrigin = corsOrigins.includes('*') ? '*' : (corsOrigins.includes(origin) ? origin : corsOrigins[0]);
     // Język komunikatów: tylko dokładne 'en' włącza angielski, brak/inna
     // wartość nagłówka = polski jak dotychczas.
     const lang = req.headers['x-kop-lang'] === 'en' ? 'en' : 'pl';
+    const acceptsGzip = /\bgzip\b/.test(req.headers['accept-encoding'] || '');
     const send = (status, data) => {
-      res.writeHead(status, {
+      const text = JSON.stringify(translateResponseMessages(data, lang));
+      const headers = {
         'Content-Type': 'application/json; charset=utf-8',
         'Access-Control-Allow-Origin': corsOrigin || '*',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Kop-Lang',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Kop-Lang, X-Kop-Images',
         'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS',
         'X-Content-Type-Options': 'nosniff',
         'X-Frame-Options': 'DENY',
         'Referrer-Policy': 'no-referrer',
         'Cache-Control': 'no-store',
+        Vary: 'Accept-Encoding',
+      };
+      if (acceptsGzip && text.length > 1024) {
+        headers['Content-Encoding'] = 'gzip';
+        res.writeHead(status, headers);
+        return res.end(zlib.gzipSync(text));
+      }
+      res.writeHead(status, headers);
+      return res.end(text);
+    };
+    const sendRaw = (status, raw) => {
+      res.writeHead(status, {
+        'Content-Type': raw.contentType || 'application/octet-stream',
+        'Access-Control-Allow-Origin': corsOrigin || '*',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        ETag: raw.etag,
       });
-      res.end(JSON.stringify(translateResponseMessages(data, lang)));
+      return res.end(raw.buffer);
+    };
+    // Pliki statyczne: kopia w pamięci + gotowy gzip + ETag (304 bez treści).
+    const sendStatic = (filePath, url) => {
+      const stat = fs.statSync(filePath);
+      const cacheKey = `${filePath}:${stat.mtimeMs}:${stat.size}`;
+      let entry = staticCache.get(cacheKey);
+      if (!entry) {
+        const body = fs.readFileSync(filePath);
+        const type = STATIC_TYPES[path.extname(filePath)] || 'application/octet-stream';
+        const compressible = /^(text\/|application\/json|image\/svg)/.test(type);
+        entry = {
+          body, type,
+          gz: compressible && body.length > 1024 ? zlib.gzipSync(body) : null,
+          etag: `"${crypto.createHash('sha1').update(body).digest('hex').slice(0, 16)}"`,
+        };
+        staticCache.clear();
+        staticCache.set(cacheKey, entry);
+      }
+      const versioned = url.searchParams.has('v');
+      const cacheControl = versioned
+        ? 'public, max-age=31536000, immutable'
+        : path.extname(filePath) === '.html'
+          ? 'no-cache'
+          : 'public, max-age=86400, stale-while-revalidate=604800';
+      const headers = {
+        'Content-Type': entry.type,
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Cache-Control': cacheControl,
+        ETag: entry.etag,
+        Vary: 'Accept-Encoding',
+      };
+      if ((req.headers['if-none-match'] || '') === entry.etag) {
+        res.writeHead(304, headers);
+        return res.end();
+      }
+      if (acceptsGzip && entry.gz) {
+        headers['Content-Encoding'] = 'gzip';
+        res.writeHead(200, headers);
+        return res.end(entry.gz);
+      }
+      res.writeHead(200, headers);
+      return res.end(entry.body);
     };
     try {
       if (req.method === 'OPTIONS') return send(204, {});
@@ -1912,20 +2104,11 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
         const filePath = path.normalize(path.join(PUBLIC_DIR, rel));
         if (filePath.startsWith(PUBLIC_DIR + path.sep) && STATIC_TYPES[path.extname(filePath)]
             && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-          res.writeHead(200, {
-            'Content-Type': STATIC_TYPES[path.extname(filePath)],
-            'X-Content-Type-Options': 'nosniff',
-            'Referrer-Policy': 'no-referrer',
-            'Cache-Control': 'no-cache',
-          });
-          return res.end(fs.readFileSync(filePath));
+          return sendStatic(filePath, url);
         }
         // Nieznana ścieżka strony -> aplikacja (routing po stronie przeglądarki).
         const indexPath = path.join(PUBLIC_DIR, 'index.html');
-        if (fs.existsSync(indexPath)) {
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache' });
-          return res.end(fs.readFileSync(indexPath));
-        }
+        if (fs.existsSync(indexPath)) return sendStatic(indexPath, url);
         throw notFound('Nie ma takiej ścieżki.');
       }
       const matched = routes.find((r) => r.method === req.method && r.regex.test(url.pathname));
@@ -1949,6 +2132,7 @@ function createApp({ store, env = process.env, stripe = null, parcel2go = null }
         }
       }
       const result = await matched.handler(req, body, params, url.searchParams, rawBodyText);
+      if (result && result.raw) return sendRaw(result.status || 200, result.raw);
       if (result && result.status && result.data) return send(result.status, result.data);
       return send(200, result || {});
     } catch (err) {

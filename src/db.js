@@ -81,6 +81,33 @@ class SqliteStore {
     return rows.map((r) => normalizeRow(table, r));
   }
   async all(table) { return this.find(table, {}); }
+
+  // Zapytanie z filtrami/wyborem kolumn/limitem — zamiast pobierania całej
+  // tabeli (ważne zwłaszcza dla listing_images: bez data_base64 na liście).
+  async query(table, { filters = {}, inFilters = {}, ltFilters = {}, select = null, order = null, limit = null, offset = null } = {}) {
+    const cols = (select && select.length ? select : TABLES[table]).filter((c) => TABLES[table].includes(c));
+    const where = []; const args = [];
+    for (const [k, v] of Object.entries(filters)) {
+      if (!TABLES[table].includes(k)) continue;
+      where.push(`${k} = ?`); args.push(boolToInt(v));
+    }
+    for (const [k, vals] of Object.entries(inFilters)) {
+      if (!TABLES[table].includes(k) || !Array.isArray(vals) || !vals.length) continue;
+      where.push(`${k} IN (${vals.map(() => '?').join(',')})`); args.push(...vals.map(boolToInt));
+    }
+    for (const [k, v] of Object.entries(ltFilters)) {
+      if (!TABLES[table].includes(k)) continue;
+      where.push(`${k} < ?`); args.push(boolToInt(v));
+    }
+    let sql = `SELECT ${cols.join(',')} FROM ${table}`;
+    if (where.length) sql += ' WHERE ' + where.join(' AND ');
+    if (order && TABLES[table].includes(order.column)) {
+      sql += ` ORDER BY ${order.column} ${order.ascending === false ? 'DESC' : 'ASC'}`;
+    }
+    if (Number.isInteger(limit) && limit > 0) { sql += ' LIMIT ?'; args.push(limit); }
+    if (Number.isInteger(offset) && offset > 0) { sql += ' OFFSET ?'; args.push(offset); }
+    return this.db.prepare(sql).all(...args).map((r) => normalizeRow(table, r));
+  }
   async update(table, id, patch) {
     const keys = Object.keys(patch).filter((k) => TABLES[table].includes(k) && k !== 'id');
     if (!keys.length) return this.get(table, id);
@@ -137,6 +164,29 @@ class SupabaseStore {
     return (rows || []).map((r) => normalizeRow(table, r));
   }
   async all(table) { return this.find(table, {}); }
+
+  async query(table, { filters = {}, inFilters = {}, ltFilters = {}, select = null, order = null, limit = null, offset = null } = {}) {
+    const cols = (select && select.length ? select : TABLES[table]).filter((c) => TABLES[table].includes(c));
+    const parts = [`select=${cols.join(',')}`];
+    for (const [k, v] of Object.entries(filters)) {
+      if (TABLES[table].includes(k)) parts.push(`${k}=eq.${encodeURIComponent(v)}`);
+    }
+    for (const [k, vals] of Object.entries(inFilters)) {
+      if (TABLES[table].includes(k) && Array.isArray(vals) && vals.length) {
+        parts.push(`${k}=in.(${vals.map((v) => encodeURIComponent(v)).join(',')})`);
+      }
+    }
+    for (const [k, v] of Object.entries(ltFilters)) {
+      if (TABLES[table].includes(k)) parts.push(`${k}=lt.${encodeURIComponent(v)}`);
+    }
+    if (order && TABLES[table].includes(order.column)) {
+      parts.push(`order=${order.column}.${order.ascending === false ? 'desc' : 'asc'}`);
+    }
+    if (Number.isInteger(limit) && limit > 0) parts.push(`limit=${limit}`);
+    if (Number.isInteger(offset) && offset > 0) parts.push(`offset=${offset}`);
+    const rows = await this.req('GET', `/${table}?${parts.join('&')}`);
+    return (rows || []).map((r) => normalizeRow(table, r));
+  }
   async update(table, id, patch) {
     const rows = await this.req('PATCH', `/${table}?id=eq.${encodeURIComponent(id)}`, patch);
     return normalizeRow(table, Array.isArray(rows) ? rows[0] : rows);
