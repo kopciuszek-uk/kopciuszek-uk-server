@@ -566,7 +566,8 @@ let auctionTimer = null;
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const gbp = (pence) => '£' + new Intl.NumberFormat(locale(), { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(pence || 0) / 100);
-const imgSrc = (im) => im ? `data:${im.mimeType};base64,${im.dataBase64}` : '';
+const imgSrc = (im) => !im ? '' : im.url ? API + im.url
+  : im.dataBase64 ? `data:${im.mimeType};base64,${im.dataBase64}` : '';
 const datePl = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleDateString(locale(), { day: 'numeric', month: 'short', year: 'numeric' }); };
 const timePl = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleString(locale(), { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }); };
 
@@ -609,7 +610,7 @@ function toast(text) {
 }
 
 async function api(path, opts = {}) {
-  const headers = { 'Content-Type': 'application/json', 'x-kop-lang': lang };
+  const headers = { 'Content-Type': 'application/json', 'x-kop-lang': lang, 'x-kop-images': 'url' };
   if (token) headers.Authorization = 'Bearer ' + token;
   let res;
   try {
@@ -618,11 +619,26 @@ async function api(path, opts = {}) {
     throw new Error(t('Brak połączenia z serwerem. Sprawdź internet i spróbuj ponownie.'));
   }
   const data = await res.json().catch(() => ({}));
+  if ((opts.method || 'GET') !== 'GET') perfCache.clear();
   if (!res.ok) {
     if (res.status === 401 && token && !path.startsWith('/api/auth/')) { setAuth('', null); }
     throw new Error(data.error || t('Coś poszło nie tak. Spróbuj ponownie.'));
   }
   return data;
+}
+/* Krótki cache w pamięci: powrót do listy/ogłoszenia jest natychmiastowy,
+   a każda zmiana (POST/PUT/DELETE) czyści cache w api(). */
+const perfCache = new Map();
+const perfGet = (key, ttlMs) => {
+  const hit = perfCache.get(key);
+  return hit && Date.now() - hit.at < ttlMs ? hit.data : null;
+};
+const perfSet = (key, data) => { perfCache.set(key, { at: Date.now(), data }); return data; };
+async function fetchListingCached(id) {
+  const key = 'listing:' + id;
+  const hit = perfGet(key, 20000);
+  if (hit) return hit;
+  return perfSet(key, (await api('/api/listings/' + encodeURIComponent(id))).listing);
 }
 let paymentsCfg = null;
 async function paymentsConfig() {
@@ -695,7 +711,7 @@ function renderNav() {
 /* ---------- Karty ogłoszeń ---------- */
 function cardHtml(l) {
   const ph = l.images && l.images[0]
-    ? `<img src="${imgSrc(l.images[0])}" alt="${esc(l.title)}" loading="lazy">` : '👕';
+    ? `<img src="${imgSrc(l.images[0])}" alt="${esc(l.title)}" loading="lazy" decoding="async">` : '👕';
   const auction = isAuction(l);
   const ended = auctionEndedNow(l);
   const priceHtml = auction
@@ -722,6 +738,11 @@ function cardHtml(l) {
     </div></article>`;
 }
 function bindFavs(root) {
+  root.querySelectorAll('a[href^="#/ogloszenie/"]').forEach((a) => {
+    const prefetch = () => { fetchListingCached(a.getAttribute('href').slice('#/ogloszenie/'.length)).catch(() => {}); };
+    a.addEventListener('pointerenter', prefetch, { once: true });
+    a.addEventListener('touchstart', prefetch, { once: true, passive: true });
+  });
   root.querySelectorAll('[data-fav]').forEach((btn) => {
     btn.onclick = async (e) => {
       e.preventDefault();
@@ -859,7 +880,8 @@ async function viewHome(params) {
   if (f.saleType) qs.set('saleType', f.saleType);
   qs.set('sort', f.sort);
   try {
-    const data = await api('/api/listings?' + qs.toString());
+    const cacheKey = 'listings:' + qs.toString();
+    const data = perfGet(cacheKey, 30000) || perfSet(cacheKey, await api('/api/listings?' + qs.toString()));
     const box = document.getElementById('results');
     if (!data.listings.length) {
       box.innerHTML = `<div class="panel center"><h2>${t('Brak ogłoszeń')}</h2>
@@ -878,9 +900,8 @@ async function viewHome(params) {
 async function viewListing(id) {
   if (auctionTimer) { clearInterval(auctionTimer); auctionTimer = null; }
   loading();
-  let l;
-  const payCfg = await paymentsConfig();
-  try { l = (await api('/api/listings/' + encodeURIComponent(id))).listing; }
+  let l; let payCfg;
+  try { [payCfg, l] = await Promise.all([paymentsConfig(), fetchListingCached(id)]); }
   catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}<p><a href="#/">${t('← Wróć do ogłoszeń')}</a></p></div>`; return; }
   document.title = l.title + ' — KOPciuszek UK';
   const mine = me && l.sellerId === me.id;
@@ -987,7 +1008,7 @@ async function viewListing(id) {
   <p><a href="#/">${t('← Wszystkie ogłoszenia')}</a></p>
   <section class="detail">
     <div class="gallery">
-      <div class="main" id="mainPh">${images[0] ? `<img src="${imgSrc(images[0])}" alt="${esc(l.title)}">` : '👕'}</div>
+      <div class="main" id="mainPh">${images[0] ? `<img src="${imgSrc(images[0])}" alt="${esc(l.title)}" fetchpriority="high">` : '👕'}</div>
       ${images.length > 1 ? `<div class="thumbs">${images.map((im, i) =>
         `<button data-thumb="${i}" class="${i === 0 ? 'on' : ''}"><img src="${imgSrc(im)}" alt="${t('Zdjęcie {n}', { n: i + 1 })}"></button>`).join('')}</div>` : ''}
     </div>
@@ -1210,9 +1231,10 @@ function resizeImage(file) {
 async function viewSell(editId) {
   if (!requireLogin(location.hash)) return;
   let existing = null;
+  const payCfgPromise = paymentsConfig();
   if (editId) {
     loading();
-    try { existing = (await api('/api/listings/' + encodeURIComponent(editId))).listing; }
+    try { existing = await fetchListingCached(editId); }
     catch (err) { app.innerHTML = `<div class="panel">${errBox(err.message)}</div>`; return; }
     if (existing.sellerId !== me.id && me.role !== 'admin') {
       app.innerHTML = '<div class="panel"><div class="err">' + t('Możesz edytować tylko własne ogłoszenia.') + '</div></div>'; return;
@@ -1224,8 +1246,8 @@ async function viewSell(editId) {
     ? Math.ceil((Date.parse(v.auctionEndsAt) - Date.now()) / 86400000) : null;
   const initialDuration = remainingDays != null && remainingDays > 0
     ? ([1, 3, 5, 7].find((d) => d >= remainingDays) || 7) : 3;
-  let photos = (existing ? existing.images : []).map((im) => ({ mimeType: im.mimeType, dataBase64: im.dataBase64, preview: imgSrc(im) }));
-  const payCfg = await paymentsConfig();
+  let photos = (existing ? existing.images : []).map((im) => ({ id: im.id, mimeType: im.mimeType, preview: imgSrc(im) }));
+  const payCfg = await payCfgPromise;
   app.innerHTML = `
   <section class="panel wide">
     <h1>${editId ? t('Edytuj ogłoszenie') : t('Wystaw ogłoszenie')}</h1>
@@ -1316,7 +1338,7 @@ async function viewSell(editId) {
       brand: fd.get('brand'), size: fd.get('size'), city: fd.get('city'),
       delivery: fd.get('delivery'), description: fd.get('description'),
       priceGbp: Number(String(fd.get('price')).replace(',', '.')),
-      images: photos.map((p) => ({ mimeType: p.mimeType, dataBase64: p.dataBase64 })),
+      images: photos.map((p) => (p.id && !p.dataBase64 ? { id: p.id } : { mimeType: p.mimeType, dataBase64: p.dataBase64 })),
     };
     body.saleType = fd.get('saleType') || 'kup_teraz';
     if (body.saleType === 'aukcja'
@@ -2212,12 +2234,13 @@ function route() {
 }
 window.addEventListener('hashchange', route);
 
-/* Start: odśwież profil, jeśli token jeszcze działa. */
-(async () => {
-  applyChrome();
-  if (token) {
-    try { me = (await api('/api/me')).user; localStorage.setItem('kop_user', JSON.stringify(me)); }
-    catch { /* api() wyczyściło sesję przy 401 */ }
-  }
-  route();
-})();
+/* Start: routing od razu (profil z localStorage), odświeżenie /api/me w tle. */
+applyChrome();
+route();
+if (token) {
+  api('/api/me').then((r) => {
+    me = r.user;
+    localStorage.setItem('kop_user', JSON.stringify(me));
+    renderNav();
+  }).catch(() => { renderNav(); /* api() wyczyściło sesję przy 401 */ });
+}
