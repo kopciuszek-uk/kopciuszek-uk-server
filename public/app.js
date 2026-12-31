@@ -88,6 +88,10 @@ const STR_EN = {
   "Obraźliwe treści": "Offensive content",
   "Zakazany towar": "Prohibited item",
   "Inne": "Other",
+  "Elektronika": "Electronics",
+  "Kosmetyki": "Cosmetics",
+  "Dom": "Home",
+  "Sport": "Sport",
   "⚠ Zgłoś": "⚠ Report",
   "🚫 Zablokuj {name}": "🚫 Block {name}",
   "Powód zgłoszenia": "Reason for reporting",
@@ -100,7 +104,7 @@ const STR_EN = {
   "Użytkownik zablokowany.": "User blocked.",
   "Polskie ciuchy w UK.": "Polish clothes in the UK.",
   "Znajdź swój ciuszek.": "Find your outfit.",
-  "Kupuj i sprzedawaj własne ubrania, buty i akcesoria — po polsku, bez prowizji na start dla kupujących. Możesz też licytować na aukcjach 🔨 albo zapytać asystenta AI o wysyłkę paczki UK ⇄ Polska 📦.": "Buy and sell your own clothes, shoes and accessories — in Polish or English, with no buyer commission to start. You can also bid in auctions 🔨 or ask the AI assistant about sending a parcel between the UK and Poland 📦.",
+  "Kupuj i sprzedawaj ubrania, buty, kosmetyki, elektronikę i inne rzeczy — po polsku, bez prowizji na start dla kupujących. Możesz też licytować na aukcjach 🔨 albo zapytać asystenta AI o wysyłkę paczki UK ⇄ Polska 📦.": "Buy and sell clothes, shoes, cosmetics, electronics and more — in Polish or English, with no buyer commission to start. You can also bid in auctions 🔨 or ask the AI assistant about sending a parcel between the UK and Poland 📦.",
   "Szukaj: sukienka, Nike, bluza…": "Search: dress, Nike, hoodie…",
   "Wszystkie kategorie": "All categories",
   "Rozmiar": "Size",
@@ -549,7 +553,7 @@ function applyChrome() {
   renderNav();
 }
 
-const categoriesMap = () => ({ damskie: t('Damskie'), meskie: t('Męskie'), dzieciece: t('Dziecięce'), buty: t('Buty'), akcesoria: t('Akcesoria') });
+const categoriesMap = () => ({ damskie: t('Damskie'), meskie: t('Męskie'), dzieciece: t('Dziecięce'), buty: t('Buty'), akcesoria: t('Akcesoria'), elektronika: t('Elektronika'), kosmetyki: t('Kosmetyki'), dom: t('Dom'), sport: t('Sport'), inne: t('Inne') });
 const conditionsMap = () => ({ nowy_z_metka: t('Nowy z metką'), nowy_bez_metki: t('Nowy bez metki'), bardzo_dobry: t('Bardzo dobry'), dobry: t('Dobry'), dostateczny: t('Dostateczny') });
 const deliveryMap = () => ({ wysylka: t('Wysyłka'), odbior: t('Odbiór osobisty'), oba: t('Wysyłka lub odbiór') });
 /* Wysyłka sprzedanych ubrań: na razie sprzedawca nadaje sam (poczta z kartką
@@ -837,7 +841,7 @@ async function viewHome(params) {
   app.innerHTML = `
     <section class="hero">
       <h1>${t('Polskie ciuchy w UK.')}<br><span class="accent">${t('Znajdź swój ciuszek.')}</span></h1>
-      <p>${t('Kupuj i sprzedawaj własne ubrania, buty i akcesoria — po polsku, bez prowizji na start dla kupujących. Możesz też licytować na aukcjach 🔨 albo zapytać asystenta AI o wysyłkę paczki UK ⇄ Polska 📦.')}</p>
+      <p>${t('Kupuj i sprzedawaj ubrania, buty, kosmetyki, elektronikę i inne rzeczy — po polsku, bez prowizji na start dla kupujących. Możesz też licytować na aukcjach 🔨 albo zapytać asystenta AI o wysyłkę paczki UK ⇄ Polska 📦.')}</p>
     </section>
     <form class="filters" id="filters">
       <input class="search" name="q" placeholder="${t('Szukaj: sukienka, Nike, bluza…')}" value="${esc(f.q)}">
