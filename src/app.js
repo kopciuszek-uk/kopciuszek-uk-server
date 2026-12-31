@@ -19,7 +19,7 @@ const STATIC_TYPES = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
-const CATEGORIES = ['damskie', 'meskie', 'dzieciece', 'buty', 'akcesoria'];
+const CATEGORIES = ['damskie', 'meskie', 'dzieciece', 'buty', 'akcesoria', 'elektronika', 'kosmetyki', 'dom', 'sport', 'inne'];
 const CONDITIONS = ['nowy_z_metka', 'nowy_bez_metki', 'bardzo_dobry', 'dobry', 'dostateczny'];
 const DELIVERY = ['wysylka', 'odbior', 'oba'];
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MB na zdjęcie (po dekodowaniu)
@@ -191,7 +191,7 @@ function publicListing(l, images = [], favourite = false, bids = [], inlineImage
 function validateListingInput(body) {
   const title = clean(body.title, 80);
   if (title.length < 3) throw bad('Tytuł musi mieć co najmniej 3 znaki.');
-  if (!CATEGORIES.includes(body.category)) throw bad('Wybierz kategorię: damskie, męskie, dziecięce, buty albo akcesoria.');
+  if (!CATEGORIES.includes(body.category)) throw bad('Wybierz kategorię: damskie, męskie, dziecięce, buty, akcesoria, elektronika, kosmetyki, dom, sport albo inne.');
   if (!CONDITIONS.includes(body.condition)) throw bad('Wybierz stan rzeczy.');
   const pricePence = Number.isInteger(body.pricePence) ? body.pricePence
     : (typeof body.priceGbp === 'number' ? Math.round(body.priceGbp * 100) : NaN);

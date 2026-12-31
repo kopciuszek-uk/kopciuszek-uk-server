@@ -77,8 +77,8 @@ const EXACT = new Map([
 
   // Ogłoszenia i zdjęcia
   ['Tytuł musi mieć co najmniej 3 znaki.', 'The title must be at least 3 characters long.'],
-  ['Wybierz kategorię: damskie, męskie, dziecięce, buty albo akcesoria.',
-    "Choose a category: women's, men's, children's, shoes or accessories."],
+  ['Wybierz kategorię: damskie, męskie, dziecięce, buty, akcesoria, elektronika, kosmetyki, dom, sport albo inne.',
+    "Choose a category: women's, men's, children's, shoes, accessories, electronics, cosmetics, home, sport or other."],
   ['Wybierz stan rzeczy.', 'Choose the condition of the item.'],
   ['Cena musi być między £0.50 a £1000.', 'The price must be between £0.50 and £1000.'],
   ['Typ sprzedaży musi być „kup_teraz” albo „aukcja”.', 'The sale type must be "kup_teraz" or "aukcja".'],
